@@ -1,4 +1,6 @@
 ## [Unreleased]
+
+## [2.1.0] - 2026-12-15
 ### Added
 - `#clear_locks_of_acquirer` (aka `#release_locks_of_acquirer`): release all locks and lock requests of the concrete acquirer id only
   (`"redis_queued_locks.release_locks_of_acquirer"` log and instrumentation event);
