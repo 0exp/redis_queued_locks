@@ -354,8 +354,10 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   `lock_state`), Lua as a frozen `<<~LUA_SCRIPT.strip.tr("\n", '').freeze` constant (`acquirer.md#5`, `#6`).
 - Normalization with `Float(...)`/`Integer(...)` inside `tap do |lock_data|`, optional fields guarded with
   `if lock_data['x']` (`acquirer.md#11`).
-- Idioms: `x == nil`/`x != nil` or truthiness (not `.nil?`); `raise(Klass, "message")` with `\` continuations, string values (lock keys, ids) via `inspect`, never in hand-written quotes (`logic.md#18`);
-  subject-less `case` with `start_with?` instead of regexps on hot paths; shorthand `key:` forwarding;
+- Idioms: `x == nil`/`x != nil` or truthiness (not `.nil?`); `raise(Klass, "message")` with `\` continuations, string
+  values (lock keys, ids) via `inspect`, never in hand-written quotes (`logic.md#18`); explicit `nil` results:
+  `return nil if ...`/`next nil if ...`, a bare `return`/`next` only in void methods and blocks whose value is not used
+  (`logic.md#19`); subject-less `case` with `start_with?` instead of regexps on hot paths; shorthand `key:` forwarding;
   `clock_gettime` (µs) for durations reported as `((finish - start) / 1_000.0).ceil(2)` ms, `Time.now.to_f` only for
   `at:`/`ts`; names `rconn`, `transact`, `pipeline`, `*_key`, `*_queue`, `acquirer_id`/`host_id` (`acq_id`/`hst_id`
   in data, logs and payloads), private `fully_*`, `scan_*`/`index_*` lookups, `swarmed__*` predicates.

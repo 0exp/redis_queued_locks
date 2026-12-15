@@ -1,6 +1,8 @@
 ## [Unreleased]
 ### Added
 - **[Claude instructions]** code navigation rule: definitions and usages via the `LSP` tool (the ruby-lsp plugin enabled in `.claude/settings.json`), grep for text;
+- **[Claude instructions]** explicit `nil` results rule: `return nil if ...`/`next nil if ...` where `nil` is the result, a bare `return`/`next`
+  only in void methods and blocks whose value is not used;
 - **[Dev dependencies]** `ruby-lsp`: the language server of the `LSP` tool (code navigation of Claude Code);
 ### Changed
 - `#queue_info`/`#queues_info`: each lock request has the `"hst_id"` field (the host identifier of the acquirer);

@@ -388,17 +388,17 @@ module RedisQueuedLocks::Resource
       #     a valid encoding, so `bytesplice` never fails on them (redis-client replies always have
       #     a valid encoding: a reply with invalid UTF-8 bytes is a binary string, its host id is
       #     derived by bytes too; `valid_encoding?` reuses the coderange computed by redis-client);
-      return unless acquirer_id.start_with?('rql:acq:') && acquirer_id.valid_encoding?
+      return nil unless acquirer_id.start_with?('rql:acq:') && acquirer_id.valid_encoding?
 
       process_end = acquirer_id.byteindex('/', 8)
-      return unless process_end
+      return nil unless process_end
 
       thread_end = acquirer_id.byteindex('/', process_end + 1)
-      return unless thread_end
+      return nil unless thread_end
 
       fiber_end = acquirer_id.byteindex('/', thread_end + 1)
       # NOTE: the ractor part ends with the separator of the identity
-      return unless fiber_end && acquirer_id.byteindex('/', fiber_end + 1)
+      return nil unless fiber_end && acquirer_id.byteindex('/', fiber_end + 1)
 
       host_id = acquirer_id.dup
       host_id.bytesplice(thread_end, fiber_end - thread_end, '') # NOTE: drop "/<fiber>"
@@ -528,7 +528,7 @@ module RedisQueuedLocks::Resource
     # @version 1.21.0
     def lock_key_from_queue(lock_queue)
       key_family = lock_key_family(lock_queue)
-      return unless key_family == :lock_queue || key_family == :read_lock_queue
+      return nil unless key_family == :lock_queue || key_family == :read_lock_queue
 
       lock_name = lock_name_from_key(lock_queue, key_family) #: String
       prepare_lock_key(lock_name)

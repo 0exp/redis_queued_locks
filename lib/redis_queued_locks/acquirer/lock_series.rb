@@ -840,7 +840,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
       meta,
       &block
     )
-      return unless block_given?
+      return nil unless block_given?
 
       unless timed
         return lease_handle ? yield(lease_handle) : yield

@@ -84,6 +84,10 @@ Related rule files (loaded for narrower paths):
     - a key with two variable parts is built only by its `Resource.prepare_*` helper (`prepare_read_lock_key`: the bytes of the pair when their encodings are incompatible), never by an own interpolation;
     - exception messages interpolate string values (lock keys and names, acquirer and host ids) with `inspect`, never in hand-written quotes: `#{lock_key.inspect}` gives the same quotes, escapes binary bytes and keeps all parts in one encoding; data dumps are `inspect`ed; the lock keys of a series in one string: `LockSeries.join_lock_keys` (it joins their bytes when they are incompatible);
     - known limitation: log lines interpolate these values as is, so a line that combines such strings (a binary lock key with a non-ASCII acquirer id, a lock key with the inspected keys of its series, a request of manual writes) is lost: the visitors (`rescue nil`) and `run_non_critical` swallow the error, the operation is not affected.
+19. Explicit `nil` results: an exit without a value means "nothing is returned" (a void exit), so `nil` as a result is always written explicitly and reads as a concrete expected value:
+    - a bare `return` (`return if ...`, `return unless ...`, a lone `return`) only in a void method (`@return [void]`, RBS `-> void`); a method that returns a value (any other `@return`/RBS type: `String?`, `Symbol?`, `untyped`, ...) returns its `nil` with `return nil if ...`, `return nil unless ...`, `return nil`; a void method never writes `return nil`;
+    - the same for blocks and loops: a bare `next`/`break` only where the value of the block/loop is not used (`each`, a block with `@yieldreturn [void]`, a `multi` transaction block, a `while` iteration), `next nil if ...` / `break nil` where it is used (`map`, `redis.with`/`synchronize` whose value is assigned or returned);
+    - no cop checks it (`Style/ReturnNil` enforces one form everywhere and can not tell a void method from a `nil` result: it stays disabled), the code review does.
 
 ## Recommendations (proposed, not yet project policy)
 Apply to new or touched code; don't refactor existing code for these unless asked.

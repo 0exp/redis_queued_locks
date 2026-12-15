@@ -206,7 +206,7 @@ module RedisQueuedLocks::Acquirer::Locks
           live_read_locks = lock_keys_batch.each_with_index.map do |_lock_key, index|
             replies_at = 1 + (index * LOCK_STATE_REPLIES)
             # NOTE: `nil` when the write lock is alive (the key exists)
-            next unless batch_state[replies_at].empty? || batch_state[replies_at + 1] == -2
+            next nil unless batch_state[replies_at].empty? || batch_state[replies_at + 1] == -2
 
             # @type var read_locks: Array[[String, Float]]
             read_locks = batch_state[replies_at + 2]

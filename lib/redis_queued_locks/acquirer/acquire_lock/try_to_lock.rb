@@ -310,7 +310,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
           acquirer_position, priority, acquirer_dead_score, queue_ttl, lock_index_enabled,
           lock_index_grace_period, fail_fast, access_strategy
         )
-        next if inter_result
+        next nil if inter_result
       end
 
       # Step 0:
@@ -1372,7 +1372,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     acquirer_position,
     acquirer_id
   )
-    return unless access_strategy == :queued && opposite_waiting_request
+    return nil unless access_strategy == :queued && opposite_waiting_request
 
     if opposite_waiting_request[1] < acquirer_position ||
        (opposite_waiting_request[1] == acquirer_position &&
@@ -1538,7 +1538,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
   # @api private
   # @since 1.22.0
   def logged_request_priority(log_sampled, log_lock_try, lock_request)
-    return unless log_sampled && log_lock_try && lock_request
+    return nil unless log_sampled && log_lock_try && lock_request
 
     RedisQueuedLocks::Resource.lock_request_priority(lock_request[1])
   end
@@ -1600,7 +1600,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     waiting_request,
     opposite_waiting_request
   )
-    return unless access_strategy == :queued
+    return nil unless access_strategy == :queued
 
     read_mode = (rw_mode == :read)
     round_trips = 0
@@ -1678,7 +1678,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     dead_head_priority = nil
     if !read_mode && waiting_request && waiting_request[0] != acquirer_id
       dead_head_priority = dead_request_priority(waiting_request, acquirer_dead_score)
-      return unless dead_head_priority
+      return nil unless dead_head_priority
 
       dead_head = waiting_request
     end
@@ -1693,7 +1693,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
       dead_ahead_priority = dead_request_priority(ahead_request, acquirer_dead_score)
       dead_ahead = ahead_request if dead_ahead_priority
     end
-    return unless dead_head_priority || dead_ahead_priority
+    return nil unless dead_head_priority || dead_ahead_priority
 
     [dead_head, dead_head_priority, dead_ahead, dead_ahead_priority]
   end
@@ -1890,7 +1890,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     read_locked = longest_read_lock ? longest_read_lock[1] > redis_time : false
 
     # NOTE: same-process conflicts are processed by the attempt (conflict strategies)
-    return if acquirer_id == current_lock_obtainer || read_locked_by_acquirer
+    return nil if acquirer_id == current_lock_obtainer || read_locked_by_acquirer
 
     # NOTE: the fail-fast check of the attempt (Fast-Step X0) without same-process conflicts
     return ((current_lock_obtainer || read_locked) ? :fail_fast_no_try : nil) if fail_fast
@@ -1930,7 +1930,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
           access_strategy, rw_mode, dropped_requests
         )
       end
-      return
+      return nil
     end
 
     # NOTE: the priority of the first request is decoded for logs only

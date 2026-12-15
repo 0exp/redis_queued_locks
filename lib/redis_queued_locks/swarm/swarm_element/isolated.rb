@@ -399,7 +399,7 @@ class RedisQueuedLocks::Swarm::SwarmElement::Isolated
   # @api private
   # @since 1.17.0
   def swarm_loop__send_command(command)
-    return if idle? || swarmed__dead? || swarm_element_commands_port == nil
+    return nil if idle? || swarmed__dead? || swarm_element_commands_port == nil
     sync.synchronize do
       swarm_element_commands_port << command
       reply = swarm_element_results_port.receive # steep:ignore

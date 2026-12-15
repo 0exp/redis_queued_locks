@@ -44,7 +44,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
     #   acquirement): the acquirement is completed, not failed;
     if on_timeout != nil
       # @type var on_timeout: Proc
-      return if on_timeout.call == true
+      return nil if on_timeout.call == true
     end
 
     if raise_errors

@@ -242,7 +242,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   # @api private
   # @since 1.24.0
   def timed_block_budget(time_limit, ttl_shift)
-    return unless time_limit
+    return nil unless time_limit
 
     # NOTE: steep is ignored cuz steep can not recognize `::Integer - ::Integer|::Float` operation
     #   here for some mystical reason (it tryes to find overloadd `-` method for integer and fails
