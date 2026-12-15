@@ -91,8 +91,8 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
   - the band liveness rule (a request is dead when its score is `<= Resource.lock_priority_band_dead_score(dead_score,
     band)`): `TryToLock#dead_request_priority` / `pipeline_dead_requests_removal` and `ClearDeadRequests.drop_dead_requests` /
     `drop_dead_requests_by_priority`;
-  - the `'priority'` field of a request (`Resource.lock_request_priority`) in `QueueInfo.queue_info` and
-    `Queues.extract_queues_info`;
+  - the `'priority'` (`Resource.lock_request_priority`) and `'hst_id'` (`Resource.host_identifier_from_acquirer`) fields
+    of a request in `QueueInfo.queue_info` and `Queues.extract_queues_info`;
   - lock-family options in `Client#lock`, `#lock!`, `#lock_series`, `#lock_series!` and the keyword lists of
     `AcquireLock.acquire_lock` and `LockSeries.lock_series`.
 - Next version for `@since`/`@version`: the version the unreleased work already uses (`git diff <base> -- lib |

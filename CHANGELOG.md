@@ -3,8 +3,12 @@
 - **[Claude instructions]** code navigation rule: definitions and usages via the `LSP` tool (the ruby-lsp plugin enabled in `.claude/settings.json`), grep for text;
 - **[Dev dependencies]** `ruby-lsp`: the language server of the `LSP` tool (code navigation of Claude Code);
 ### Changed
+- `#queue_info`/`#queues_info`: each lock request has the `"hst_id"` field (the host identifier of the acquirer);
 - **[Claude instructions]** `@since`/`@version` of new code after the formal `2.0.0` release: the next minor version (`2.1.0`), never `2.0.0`;
 - **[Claude instructions]** CHANGELOG also lists the changes of `.claude` instructions, CI, specs only and dev dependencies, marked by their area;
+### Fixed
+- the zombie flushing (`#flush_zombies` and the swarm), `#zombie_locks`/`#zombie_acquirers`/`#zombies_info` and `#lock_info`/`#locks_info`
+  could fail on lock queue and readers registry members that are not RQL acquirer ids (manual writes);
 
 ## [2.0.0] - 2026-11-09
 ### Changed

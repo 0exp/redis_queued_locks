@@ -1489,12 +1489,15 @@ lock acquirers and their position in queue. The queue of write lock requests is 
   - set is ordered by score in ASC manner (inside the Redis Set);
   - score is represented as a timestamp when the lock request was made shifted by the
     [priority](#lock-request-prioritization) band (`-priority * 2**32` seconds: the default priority `0` keeps the timestamp);
-  - represents the acquirer identifier and their score as an array of hashes;
+  - represents the acquirer identifier, its host identifier and their score as an array of hashes;
 - returns `nil` if lock queues (write and read) do not exist;
-- lock queue data (`Hash<String,String|Array<Hash<String|Numeric>>`):
+- lock queue data (`Hash<String,String|Array<Hash<String,String|Numeric|nil>>>`):
   - `"lock_queue"` - `string` - lock queue key in redis (write lock requests);
   - `"queue"` - `array` - an array of lock requests (array of hashes):
     - `"acq_id"` - `string` - acquirer identifier (process_id/thread_id/fiber_id/ractor_id/identity by default);
+    - `"hst_id"` - `string` - host identifier of the acquirer (process_id/thread_id/ractor_id/identity: derived from `"acq_id"`,
+      the same as `"hst_id"` of [#lock_info](#lock_info)); `nil` for a lock queue member that is not an RQL acquirer identifier
+      (manual writes of the lock queues);
     - `"score"` - `float`/`epoch` - the position of the lock request: time when the lock request was made (epoch) shifted by
       `-priority * 2**32` seconds (the time itself for the default priority `0`);
     - `"rw_mode"` - `string` - the requested lock mode (`"write"`);
@@ -1510,15 +1513,19 @@ rql.queue_info("your_lock_name")
   "lock_queue" => "rql:lock_queue:your_lock_name",
   "queue" => [
     # (a lock request of the high priority: ahead of the requests of the default priority)
-    { "acq_id" => "rql:acq:123/456/567/678/fa76df9cc2", "score" => -2583360655.459158, "rw_mode" => "write", "priority" => 1 },
-    { "acq_id" => "rql:acq:123/567/456/679/c7bfcaf4f9", "score" => 1711606640.540906, "rw_mode" => "write", "priority" => 0 },
-    { "acq_id" => "rql:acq:555/329/523/127/7329553b11", "score" => 1711606640.540963, "rw_mode" => "write", "priority" => 0 },
+    { "acq_id" => "rql:acq:123/456/567/678/fa76df9cc2", "hst_id" => "rql:hst:123/456/678/fa76df9cc2",
+      "score" => -2583360655.459158, "rw_mode" => "write", "priority" => 1 },
+    { "acq_id" => "rql:acq:123/567/456/679/c7bfcaf4f9", "hst_id" => "rql:hst:123/567/679/c7bfcaf4f9",
+      "score" => 1711606640.540906, "rw_mode" => "write", "priority" => 0 },
+    { "acq_id" => "rql:acq:555/329/523/127/7329553b11", "hst_id" => "rql:hst:555/329/127/7329553b11",
+      "score" => 1711606640.540963, "rw_mode" => "write", "priority" => 0 },
     # ...etc
   ],
   # (when read lock requests exist)
   "read_lock_queue" => "rql:lock_read_queue:your_lock_name",
   "read_queue" => [
-    { "acq_id" => "rql:acq:123/456/567/700/fa76df9cc2", "score" => 1711606640.541011, "rw_mode" => "read", "priority" => 0 },
+    { "acq_id" => "rql:acq:123/456/567/700/fa76df9cc2", "hst_id" => "rql:hst:123/456/700/fa76df9cc2",
+      "score" => 1711606640.541011, "rw_mode" => "read", "priority" => 0 },
     # ...etc
   ]
 }
@@ -2094,7 +2101,7 @@ rql.locks # or rql.locks(scan_size: 123)
   - `:with_info` - `Boolean` - `false` by default (for details see [#queues_info](#queues_info---get-list-of-queues-with-their-info));
 - returns:
   - `Set<String>` (for `with_info: false`);
-  - `Set<Hash<Symbol,Any>>` (for `with_info: true`). See [#locks_info](#locks_info---get-list-of-locks-with-their-info) for details;
+  - `Set<Hash<Symbol,Any>>` (for `with_info: true`). See [#queues_info](#queues_info---get-list-of-queues-with-their-info) for details;
 
 ```ruby
 rql.queues # or rql.queues(scan_size: 123)
@@ -2207,8 +2214,9 @@ rql.locks_info # or rql.locks_info(scan_size: 123)
 - returns `Set<Hash<Symbol,Any>>` (see [#queue_info](#queue_info) and examples below for details).
   - contained data: `{ queue: String, requests: Array<Hash<String,Any>> }`
   - `:queue` - `String` - lock key queue in Redis;
-  - `:requests` - `Array<Hash<String,Any>>` - lock requests in the que with their acquirer id, score, requested lock mode
-    (`"rw_mode"` - `"write"` for `rql:lock_queue:*`, `"read"` for read lock queues `rql:lock_read_queue:*`) and priority.
+  - `:requests` - `Array<Hash<String,Any>>` - lock requests in the queue with their acquirer id, host id, score, requested lock
+    mode (`"rw_mode"` - `"write"` for `rql:lock_queue:*`, `"read"` for read lock queues `rql:lock_read_queue:*`) and priority
+    (the same request data as in [#queue_info](#queue_info)).
 
 ```ruby
 rql.queues_info # or rql.qeuues_info(scan_size: 123)
@@ -2216,13 +2224,18 @@ rql.queues_info # or rql.qeuues_info(scan_size: 123)
 => #<Set:
  {{:queue=>"rql:lock_queue:some-lock-123",
    :requests=>
-    [{"acq_id"=>"rql:acq:38529/4500/4520/4360/66093702f24a3129", "score"=>1711606640.540842, "rw_mode"=>"write", "priority"=>0},
-     {"acq_id"=>"rql:acq:38529/4580/4600/4360/66093702f24a3129", "score"=>1711606640.540906, "rw_mode"=>"write", "priority"=>0},
-     {"acq_id"=>"rql:acq:38529/4620/4640/4360/66093702f24a3129", "score"=>1711606640.5409632, "rw_mode"=>"write", "priority"=>0}]},
+    [{"acq_id"=>"rql:acq:38529/4500/4520/4360/66093702f24a3129", "hst_id"=>"rql:hst:38529/4500/4360/66093702f24a3129",
+      "score"=>1711606640.540842, "rw_mode"=>"write", "priority"=>0},
+     {"acq_id"=>"rql:acq:38529/4580/4600/4360/66093702f24a3129", "hst_id"=>"rql:hst:38529/4580/4360/66093702f24a3129",
+      "score"=>1711606640.540906, "rw_mode"=>"write", "priority"=>0},
+     {"acq_id"=>"rql:acq:38529/4620/4640/4360/66093702f24a3129", "hst_id"=>"rql:hst:38529/4620/4360/66093702f24a3129",
+      "score"=>1711606640.5409632, "rw_mode"=>"write", "priority"=>0}]},
   {:queue=>"rql:lock_read_queue:some-lock-456",
    :requests=>
-    [{"acq_id"=>"rql:acq:38529/4380/4400/4360/66093702f24a3129", "score"=>1711606640.540722, "rw_mode"=>"read", "priority"=>0},
-     {"acq_id"=>"rql:acq:38529/4420/4440/4360/66093702f24a3129", "score"=>1711606640.5407748, "rw_mode"=>"read", "priority"=>0}]},
+    [{"acq_id"=>"rql:acq:38529/4380/4400/4360/66093702f24a3129", "hst_id"=>"rql:hst:38529/4380/4360/66093702f24a3129",
+      "score"=>1711606640.540722, "rw_mode"=>"read", "priority"=>0},
+     {"acq_id"=>"rql:acq:38529/4420/4440/4360/66093702f24a3129", "hst_id"=>"rql:hst:38529/4420/4360/66093702f24a3129",
+      "score"=>1711606640.5407748, "rw_mode"=>"read", "priority"=>0}]},
   ...}>
 ```
 ---
@@ -3901,7 +3914,6 @@ Detalized event semantics and payload structure:
 
 - **Major**:
   - think about "thread priority" configuration :thinking:;
-  - add `hst_id` to all methods that works with queues info;
   - try to return the `fiber object id` to the lock host identifier (we cant use fiber object id cuz `ObjectSpace` has no access to the fiber object space after the any ractor object initialization)
   - Swarm:
     - circuit-breaker for long-living failures of your infrastructure inside the swarm elements and supervisor:

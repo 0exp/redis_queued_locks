@@ -15,7 +15,7 @@ module RedisQueuedLocks::Acquirer::Queues
     #
     # @api private
     # @since 1.0.0
-    # @version 1.22.0
+    # @version 2.1.0
     def queues(redis_client, scan_size:, with_info:, lock_index_enabled:)
       # NOTE: (arguments) the same range as the config key: zero/negative sizes fail SCAN/ZSCAN
       #   (`COUNT 0`) and the batching (`each_slice(0)`);
@@ -143,13 +143,15 @@ module RedisQueuedLocks::Acquirer::Queues
     # @param lock_queues [Set<String>]
     # @param scan_size [Integer] The number of queues whose requests are read in one round trip.
     # @return [Set<Hash<Symbol,Any>>]
-    #   - each request: `{ 'acq_id' => String, 'score' => Float, 'rw_mode' => 'read'/'write',
-    #     'priority' => Integer }` (the priority is decoded from the position: see
-    #     `RedisQueuedLocks::Resource::LOCK_PRIORITY_BAND`);
+    #   - each request: `{ 'acq_id' => String, 'hst_id' => String/nil, 'score' => Float,
+    #     'rw_mode' => 'read'/'write', 'priority' => Integer }` (the host is derived from the
+    #     acquirer id: `nil` for a member that is not an acquirer id, see
+    #     `RedisQueuedLocks::Resource.host_identifier_from_acquirer`; the priority is decoded from
+    #     the position: see `RedisQueuedLocks::Resource::LOCK_PRIORITY_BAND`);
     #
     # @api private
     # @since 1.0.0
-    # @version 1.22.0
+    # @version 2.1.0
     def extract_queues_info(redis_client, lock_queues, scan_size)
       # NOTE: the same approach as in `QueueInfo` (duplicated on purpose: public operation modules
       #   do not reuse each other, they share logic via `Resource`, `Utilities`);
@@ -179,6 +181,7 @@ module RedisQueuedLocks::Acquirer::Queues
               requests: queues_requests[index].map do |val|
                 {
                   'acq_id' => val[0],
+                  'hst_id' => RedisQueuedLocks::Resource.host_identifier_from_acquirer(val[0]),
                   'score' => val[1],
                   'rw_mode' => rw_mode,
                   'priority' => RedisQueuedLocks::Resource.lock_request_priority(val[1])

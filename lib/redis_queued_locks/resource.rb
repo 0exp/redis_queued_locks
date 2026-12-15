@@ -353,20 +353,42 @@ module RedisQueuedLocks::Resource
     #   - acquirer id: `rql:acq:<pid>/<thread>/<fiber>/<ractor>/<identity>`;
     #   - host id: `rql:hst:<pid>/<thread>/<ractor>/<identity>` (the same as `host_identifier`);
     #
+    # NOTE: (manual writes) the members of the lock request queues and of the readers registries
+    #   are acquirer ids written by RQL, but these keys can be written manually (or by other
+    #   programs): a string that is not an acquirer id (no `rql:acq:` prefix, less than four `/`
+    #   separators after it, a broken encoding) has no host: `nil`, never an error or a wrong host
+    #   id (info results show it as `nil`, the swarm never treats such a member as a member of
+    #   a zombie host);
+    #
     # @param acquirer_id [String]
-    # @return [String]
+    # @return [String,NilClass] `nil` when the given string is not an acquirer id.
     #
     # @api private
     # @since 1.18.0
+    # @version 2.1.0
     def host_identifier_from_acquirer(acquirer_id)
       # NOTE:
       #   - the host id is the acquirer id with another prefix and without the fiber part, so it is
       #     built in place from the acquirer id copy (one allocation: no intermediate strings and
       #     arrays of `delete_prefix`/`split`, no substrings);
       #   - 8 is the size of the `rql:acq:` prefix;
-      #   - byte positions are used cuz identity can contain any (multibyte) symbols;
-      thread_end = acquirer_id.byteindex('/', acquirer_id.byteindex('/', 8).to_i + 1).to_i
-      fiber_end = acquirer_id.byteindex('/', thread_end + 1).to_i
+      #   - byte positions are used cuz identity can contain any (multibyte) symbols: the found
+      #     separators (`/`) and the end of the prefix are character boundaries of a string with
+      #     a valid encoding, so `bytesplice` never fails on them (redis-client replies always have
+      #     a valid encoding: a reply with invalid UTF-8 bytes is a binary string, its host id is
+      #     derived by bytes too; `valid_encoding?` reuses the coderange computed by redis-client);
+      return unless acquirer_id.start_with?('rql:acq:') && acquirer_id.valid_encoding?
+
+      process_end = acquirer_id.byteindex('/', 8)
+      return unless process_end
+
+      thread_end = acquirer_id.byteindex('/', process_end + 1)
+      return unless thread_end
+
+      fiber_end = acquirer_id.byteindex('/', thread_end + 1)
+      # NOTE: the ractor part ends with the separator of the identity
+      return unless fiber_end && acquirer_id.byteindex('/', fiber_end + 1)
+
       host_id = acquirer_id.dup
       host_id.bytesplice(thread_end, fiber_end - thread_end, '') # NOTE: drop "/<fiber>"
       host_id.bytesplice(0, 8, 'rql:hst:')

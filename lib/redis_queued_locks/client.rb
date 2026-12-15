@@ -963,13 +963,13 @@ class RedisQueuedLocks::Client
   end
 
   # @param lock_name [String]
-  # @return [Hash<String|Array<Hash<String,String|Numeric>>,NilClass]
+  # @return [Hash<String,String|Array<Hash<String,String|Numeric|NilClass>>,NilClass]
   #   - write lock requests and read lock requests (when they exist);
   #   - see `RedisQueuedLocks::Acquirer::QueueInfo.queue_info` for details;
   #
   # @api public
   # @since 1.0.0
-  # @version 1.22.0
+  # @version 2.1.0
   def queue_info(lock_name)
     RedisQueuedLocks::Acquirer::QueueInfo.queue_info(redis_client, lock_name)
   end
@@ -1403,7 +1403,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.22.0
+  # @version 2.1.0
   def queues(scan_size: config['key_extraction_batch_size'], with_info: false)
     RedisQueuedLocks::Acquirer::Queues.queues(
       redis_client, scan_size:, with_info:, lock_index_enabled: config['lock_index_enabled']
@@ -1417,7 +1417,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.22.0
+  # @version 2.1.0
   def queues_info(scan_size: config['key_extraction_batch_size'])
     queues(scan_size:, with_info: true) #: RedisQueuedLocks::Acquirer::Queues::queuesInfo
   end

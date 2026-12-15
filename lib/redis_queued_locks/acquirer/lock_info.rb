@@ -109,7 +109,7 @@ module RedisQueuedLocks::Acquirer::LockInfo
     #
     # @api private
     # @since 1.18.0
-    # @version 1.20.0
+    # @version 2.1.0
     # rubocop:disable Metrics/MethodLength
     def read_lock_info(redis_client, lock_name, lock_key, redis_time, read_locks)
       now = RedisQueuedLocks::Resource.redis_time_ms(redis_time)
@@ -134,7 +134,8 @@ module RedisQueuedLocks::Acquirer::LockInfo
 
         # NOTE: acquirer and host ids are not stored in the read lock data (both are derived from
         #   the acquirer id): they are the first fields like in the write lock info (read lock data
-        #   of older versions contains them with the same values);
+        #   of older versions contains them with the same values); a registry member that is not
+        #   an acquirer id (manual writes) has no host: `nil`;
         # @type var reader: Hash[String,String|Float|Integer|nil]
         reader = {
           'acq_id' => acquirer_id,

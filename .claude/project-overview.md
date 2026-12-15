@@ -322,8 +322,14 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   `queue_info` (`'read_lock_queue'`/`'read_queue'` when present), `locks`/`locks_info`, `queues`/`queues_info`;
   write lock info in `lock_info`/`locks_info` has `'lock_key'` and `'rw_mode' => 'write'` (computed on formatting,
   not stored), so `'rw_mode'` is a reserved `meta` key (validated in `AcquireLock` and `LockSeries`);
-  every request in `queue_info`/`queues_info` is `{ 'acq_id', 'score', 'rw_mode' => 'write'|'read' }`
-  (`queues_info` derives the mode from the queue key via `Resource.lock_queue_rw_mode`).
+  every request in `queue_info`/`queues_info` is `{ 'acq_id', 'hst_id', 'score', 'rw_mode' => 'write'|'read', 'priority' }`
+  (`queues_info` derives the mode from the queue key via `Resource.lock_queue_rw_mode`; `'hst_id'` is derived from the
+  member, never stored: `Resource.host_identifier_from_acquirer`).
+- Members that are not acquirer ids (manual writes of the lock request queues and readers registries, RQL never writes
+  them): `Resource.host_identifier_from_acquirer` is total (`nil` for a string without the `rql:acq:` prefix or the four `/`
+  separators, never an error or a wrong host): `'hst_id' => nil` in `queue_info`/`queues_info` and in the readers of
+  `lock_info`/`locks_info`, never a member of a zombie host (the swarm keeps such members in both lookup modes), never the
+  host of a `clear_locks_of` acquirer (no read locks are released for it).
 - `lock_series` (both modes): one mode per series, see "Lock series".
 - Own read lock operations (current acquirer via `current_acquirer_id(identity:)`): `unlock_read` /
   `release_read_lock` (`ZREM` + `DEL` reader data, event `explicit_read_lock_release`, result

@@ -226,7 +226,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
     #
     # @api private
     # @since 1.14.0
-    # @version 1.20.0
+    # @version 2.1.0
     # rubocop:disable Metrics/MethodLength
     def fully_release_locks_of(
       refused_host_id,
@@ -239,7 +239,8 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
       rel_key_cnt = 0
       tch_queue_cnt = 0
       # NOTE: (RW) read locks store acquirer ids only (the host is a part of the acquirer id),
-      #   so they are released only when the passed acquirer belongs to the passed host;
+      #   so they are released only when the passed acquirer belongs to the passed host (a passed
+      #   string that is not an acquirer id has no host: no read locks are released for it);
       with_read_locks =
         RedisQueuedLocks::Resource.host_identifier_from_acquirer(refused_acquirer_id) ==
         refused_host_id
