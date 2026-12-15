@@ -329,7 +329,11 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   them): `Resource.host_identifier_from_acquirer` is total (`nil` for a string without the `rql:acq:` prefix or the four `/`
   separators, never an error or a wrong host): `'hst_id' => nil` in `queue_info`/`queues_info` and in the readers of
   `lock_info`/`locks_info`, never a member of a zombie host (the swarm keeps such members in both lookup modes), never the
-  host of a `clear_locks_of` acquirer (no read locks are released for it).
+  host of a `clear_locks_of` acquirer (no read locks are released for it); a member with non-UTF-8 bytes (a binary string from
+  redis-client) of a lock with a non-ASCII name gets the reader data key built from the bytes (`Resource.prepare_read_lock_key`:
+  the interpolation of incompatible encodings fails), so `lock_info`/`locks_info`, `keys`, `unlock`, `clear_locks` and
+  `extend_lock_ttl(all_read_locks: true)` work with it; a log line that names such a member can be lost (the visitors swallow
+  the encoding error), never the operation.
 - `lock_series` (both modes): one mode per series, see "Lock series".
 - Own read lock operations (current acquirer via `current_acquirer_id(identity:)`): `unlock_read` /
   `release_read_lock` (`ZREM` + `DEL` reader data, event `explicit_read_lock_release`, result

@@ -9,6 +9,8 @@
 ### Fixed
 - the zombie flushing (`#flush_zombies` and the swarm), `#zombie_locks`/`#zombie_acquirers`/`#zombies_info` and `#lock_info`/`#locks_info`
   could fail on lock queue and readers registry members that are not RQL acquirer ids (manual writes);
+- `#lock_info`/`#locks_info`, `#keys`, `#unlock`, `#clear_locks` and `#extend_lock_ttl(all_read_locks: true)` could fail on readers registry
+  members with non-UTF-8 bytes (manual writes) of locks with non-ASCII names;
 
 ## [2.0.0] - 2026-11-09
 ### Changed

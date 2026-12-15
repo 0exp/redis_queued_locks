@@ -6932,6 +6932,66 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
     end
 
+    specify 'binary readers registry members (manual writes) of a lock with a non-ASCII name' do
+      # NOTE: a member with non-UTF-8 bytes comes from redis-client as a binary string: the key of
+      #   its read lock data is built from the bytes (the interpolation with a non-ASCII lock name
+      #   fails with `Encoding::CompatibilityError`), the read lock operations work with it;
+      client = RedisQueuedLocks::Client.new(redis)
+      lock_name = 'rw.binary.ключ'
+      member = "\xFFreader".b
+      readers_key = 'rql:lock_readers:rw.binary.ключ'
+      read_lock_key = "rql:lock_reader:rw.binary.ключ:\xFFreader".b
+      write_read_lock = lambda do
+        reader_expiry = RedisQueuedLocks::Resource.redis_time_ms(redis.call('TIME')) + 60_000
+        redis.call('ZADD', readers_key, reader_expiry, member)
+        redis.call('PEXPIRE', readers_key, 60_000)
+        redis.call('HSET', read_lock_key, 'ts', Time.now.to_f, 'ini_ttl', 60_000)
+        redis.call('PEXPIRE', read_lock_key, 60_000)
+        # NOTE: the keys are written directly (not by RQL acquirers): the keyspace SCAN finds them,
+        #   the lock index gets them by `#reindex_locks` (the lock index is the only lookup then);
+        client.reindex_locks if client.config['lock_index_enabled']
+      end
+      write_read_lock.call
+      lock_info = {
+        'lock_key' => 'rql:lock:rw.binary.ключ',
+        'rw_mode' => 'read',
+        'rem_ttl' => be_a(Integer),
+        'readers' => [
+          {
+            'acq_id' => member, 'hst_id' => nil, 'ts' => be_a(Float), 'ini_ttl' => 60_000,
+            'rem_ttl' => be_a(Integer)
+          }
+        ]
+      }
+
+      aggregate_failures 'lock info and keys' do
+        expect(client.lock_info(lock_name)).to match(lock_info)
+        expect(client.locks_info).to contain_exactly(
+          { lock: 'rql:lock:rw.binary.ключ', status: :alive, info: match(lock_info) }
+        )
+        expect(client.keys).to contain_exactly(readers_key, read_lock_key)
+      end
+
+      aggregate_failures 'extend_lock_ttl of all read locks' do
+        expect(
+          client.extend_lock_ttl(lock_name, 10_000, rw_mode: :read, all_read_locks: true)
+        ).to match({ ok: true, result: { extended_locks_count: 1 } })
+        expect(redis.call('PTTL', read_lock_key)).to be > 60_000
+      end
+
+      aggregate_failures 'unlock: the read lock is released with its data' do
+        expect(client.unlock(lock_name)).to match({ ok: true, result: be_a(Hash) })
+        expect(redis.call('EXISTS', readers_key, read_lock_key)).to eq(0)
+      end
+
+      aggregate_failures 'clear_locks: the read lock is released with its data' do
+        write_read_lock.call
+        expect(client.clear_locks).to match({ ok: true, result: be_a(Hash) })
+        expect(redis.call('EXISTS', readers_key, read_lock_key)).to eq(0)
+        expect(client.keys).to be_empty
+      end
+    end
+
     specify 'zombie read locks' do
       client = RedisQueuedLocks::Client.new(redis) do |config|
         config['swarm.auto_swarm'] = false

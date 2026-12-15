@@ -217,14 +217,25 @@ module RedisQueuedLocks::Resource
     # id and are not stored). It is a data carrier only: the readers registry is the source of
     # truth for the read lock existence.
     #
+    # NOTE: (manual writes) the key is built from the lock name and a readers registry member,
+    #   which can be any string: a member with non-UTF-8 bytes comes from redis-client as a binary
+    #   string, incompatible with a lock name with non-ASCII symbols (`Encoding::CompatibilityError`
+    #   of the interpolation), so the key of such a pair is built from their bytes (the same bytes
+    #   as the key of compatible strings);
+    #
     # @param lock_name [String]
     # @param acquirer_id [String]
     # @return [String]
     #
     # @api private
     # @since 1.18.0
+    # @version 2.1.0
     def prepare_read_lock_key(lock_name, acquirer_id)
       "rql:lock_reader:#{lock_name}:#{acquirer_id}"
+    rescue Encoding::CompatibilityError
+      # NOTE: (manual writes) incompatible encodings only: compatible strings (the hot path of
+      #   the read lock acquirement) never get here and pay nothing for this fallback;
+      "rql:lock_reader:#{lock_name.b}:#{acquirer_id.b}"
     end
 
     # Mode of the lock requests stored in the given lock queue.

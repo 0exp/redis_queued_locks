@@ -3004,7 +3004,8 @@ rql.lock('report') { rebuild_report } # rw_mode: :write by default
   - each read lock has its own data with the same structure as the write lock data: acquirer, host, timestamp,
     initial ttl, `:meta` (with the same reserved keys) and reentrant lock data (`spc_cnt`, `spc_ext_ttl`, ...);
     the read lock data lives as long as the read lock and is returned by `#lock_info`/`#locks_info` for each reader
-    (acquirer and host are not stored: both are derived from the acquirer id);
+    (acquirer and host are not stored: both are derived from the acquirer id; the host is `nil` for a readers
+    registry member that is not an RQL acquirer identifier: manual writes of the readers registry);
   - `#unlock` releases the lock entirely: the write lock, all read locks (with their data) and all lock requests;
   - `#unlock_read` (aka `#release_read_lock`) releases the read lock of the current acquirer
     (suitable for read locks obtained without a block), or the read lock of the acquirer passed via `acquirer_id:`;
