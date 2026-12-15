@@ -1986,7 +1986,7 @@ rql.release_locks_of(host_id: rql.current_host_id, acquirer_id: rql.current_acqu
   without `WATCH`: a lock re-acquired in between by another acquirer can be deleted;
 - produces `"redis_queued_locks.release_locks_of_acquirer"` instrumentation event;
 - accepts:
-  - `:acquirer_id` - (required) `[String]`
+  - `acquirer_id` - (required, positional) `[String]`
     - acquirer indentifier whose locks we want to release and which we want to remove from all locks queues;
     - a non-empty String (`RedisQueuedLocks::ArgumentError` otherwise);
   - `:lock_scan_size` - (optional) `[Integer]`
@@ -2040,9 +2040,9 @@ rql.release_locks_of(host_id: rql.current_host_id, acquirer_id: rql.current_acqu
     - `:tch_queue_cnt` - `Integer` - the count of touched (modified) queues (the number of queues from which the acquirer was removed);
 
 ```ruby
-rql.clear_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f09d8c3420")
+rql.clear_locks_of_acquirer("rql:acq:41478/4320/4340/4360/848818f09d8c3420")
 # -- or (alias) --
-rql.release_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f09d8c3420")
+rql.release_locks_of_acquirer("rql:acq:41478/4320/4340/4360/848818f09d8c3420")
 
 # -> result
 {
@@ -2076,7 +2076,7 @@ rql.release_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f
   without `WATCH`: a lock re-acquired in between by another acquirer can be deleted;
 - produces `"redis_queued_locks.release_locks_of_host"` instrumentation event;
 - accepts:
-  - `:host_id` - (required) `[String]`
+  - `host_id` - (required, positional) `[String]`
     - host indentifier whose locks (of all its acquirers) we want to release and whose requests we want to remove from all locks queues;
     - a non-empty String (`RedisQueuedLocks::ArgumentError` otherwise);
   - `:lock_scan_size` - (optional) `[Integer]`
@@ -2130,9 +2130,9 @@ rql.release_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f
     - `:tch_queue_cnt` - `Integer` - the count of touched (modified) queues (the number of queues from which the requests of the host were removed);
 
 ```ruby
-rql.clear_locks_of_host(host_id: "rql:hst:41478/4320/4360/848818f09d8c3420")
+rql.clear_locks_of_host("rql:hst:41478/4320/4360/848818f09d8c3420")
 # -- or (alias) --
-rql.release_locks_of_host(host_id: "rql:hst:41478/4320/4360/848818f09d8c3420")
+rql.release_locks_of_host("rql:hst:41478/4320/4360/848818f09d8c3420")
 
 # -> result
 {

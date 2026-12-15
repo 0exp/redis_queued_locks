@@ -114,7 +114,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfHost
       if !refused_host_id.is_a?(::String) || refused_host_id.empty?
         raise(
           RedisQueuedLocks::ArgumentError,
-          "`:host_id` argument should be a non-empty String, got #{refused_host_id.inspect}."
+          "`host_id` argument should be a non-empty String, got #{refused_host_id.inspect}."
         )
       end
       # NOTE: (arguments) the same ranges as the config keys: zero/negative sizes fail SCAN/ZSCAN

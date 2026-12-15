@@ -3595,23 +3595,19 @@ RSpec.shared_examples 'redis_queued_locks' do
               )
             end,
             lambda do
-              client.clear_locks_of_acquirer(
-                acquirer_id: client.current_acquirer_id, lock_scan_size: value
-              )
+              client.clear_locks_of_acquirer(client.current_acquirer_id, lock_scan_size: value)
             end,
             lambda do
-              client.clear_locks_of_host(host_id: client.current_host_id, lock_scan_size: value)
+              client.clear_locks_of_host(client.current_host_id, lock_scan_size: value)
             end
           ],
           queue_scan_size: [
             -> { client.clear_current_locks(queue_scan_size: value) },
             lambda do
-              client.clear_locks_of_acquirer(
-                acquirer_id: client.current_acquirer_id, queue_scan_size: value
-              )
+              client.clear_locks_of_acquirer(client.current_acquirer_id, queue_scan_size: value)
             end,
             lambda do
-              client.clear_locks_of_host(host_id: client.current_host_id, queue_scan_size: value)
+              client.clear_locks_of_host(client.current_host_id, queue_scan_size: value)
             end
           ],
           dead_ttl: [-> { client.clear_dead_requests(dead_ttl: value) }],
@@ -3629,19 +3625,19 @@ RSpec.shared_examples 'redis_queued_locks' do
 
     aggregate_failures 'identifiers of #clear_locks_of_acquirer and #clear_locks_of_host' do
       expect do
-        client.clear_locks_of_acquirer(acquirer_id: '')
-      end.to raise_error(RedisQueuedLocks::ArgumentError, /`:acquirer_id`/)
+        client.clear_locks_of_acquirer('')
+      end.to raise_error(RedisQueuedLocks::ArgumentError, /`acquirer_id`/)
       expect do
-        client.clear_locks_of_host(host_id: '')
-      end.to raise_error(RedisQueuedLocks::ArgumentError, /`:host_id`/)
+        client.clear_locks_of_host('')
+      end.to raise_error(RedisQueuedLocks::ArgumentError, /`host_id`/)
       # NOTE: type-invalid values are rejected by the RBS runtime checks before the validation
       unless RBS_RUNTIME_TEST
         expect do
-          client.clear_locks_of_acquirer(acquirer_id: nil)
-        end.to raise_error(RedisQueuedLocks::ArgumentError, /`:acquirer_id`/)
+          client.clear_locks_of_acquirer(nil)
+        end.to raise_error(RedisQueuedLocks::ArgumentError, /`acquirer_id`/)
         expect do
-          client.clear_locks_of_host(host_id: :host)
-        end.to raise_error(RedisQueuedLocks::ArgumentError, /`:host_id`/)
+          client.clear_locks_of_host(:host)
+        end.to raise_error(RedisQueuedLocks::ArgumentError, /`host_id`/)
       end
     end
 
@@ -3999,12 +3995,10 @@ RSpec.shared_examples 'redis_queued_locks' do
       client.clear_current_locks(instrument: { op: :clear_current_locks })
       client.lock('obs.c', ttl: 10_000)
       client.clear_locks_of_acquirer(
-        acquirer_id: client.current_acquirer_id, instrument: { op: :clear_locks_of_acquirer }
+        client.current_acquirer_id, instrument: { op: :clear_locks_of_acquirer }
       )
       client.lock('obs.d', ttl: 10_000)
-      client.clear_locks_of_host(
-        host_id: client.current_host_id, instrument: { op: :clear_locks_of_host }
-      )
+      client.clear_locks_of_host(client.current_host_id, instrument: { op: :clear_locks_of_host })
       client.clear_dead_requests(dead_ttl: 1, instrument: { op: :clear_dead_requests })
       client.reindex_locks(instrument: { op: :reindex_locks })
 
@@ -7106,7 +7100,7 @@ RSpec.shared_examples 'redis_queued_locks' do
         # NOTE: small batches: the full batches and the rest
         expect(
           client.clear_locks_of_acquirer(
-            acquirer_id:, lock_scan_size: 2, queue_scan_size: 3, instrument: { op: :acquirer }
+            acquirer_id, lock_scan_size: 2, queue_scan_size: 3, instrument: { op: :acquirer }
           )
         ).to match(released.call(2, 4))
         expect(client.locked?('of.current')).to eq(false)
@@ -7133,7 +7127,7 @@ RSpec.shared_examples 'redis_queued_locks' do
         # NOTE: the host of the current acquirer has its fiber acquirer left
         expect(
           client.clear_locks_of_host(
-            host_id:, lock_scan_size: 2, queue_scan_size: 3, instrument: { op: :host }
+            host_id, lock_scan_size: 2, queue_scan_size: 3, instrument: { op: :host }
           )
         ).to match(released.call(2, 4))
         expect(client.locked?('of.fiber')).to eq(false)
@@ -7157,8 +7151,8 @@ RSpec.shared_examples 'redis_queued_locks' do
           match(/hst_id => '#{host_id}' rel_time => .+ rel_key_cnt => 2 tch_queue_cnt => 4\z/)
         )
         # NOTE: a repeated cleanup has nothing to release
-        expect(client.clear_locks_of_host(host_id:)).to match(released.call(0, 0))
-        expect(client.clear_locks_of_host(host_id: thread_host_id)).to match(released.call(2, 4))
+        expect(client.clear_locks_of_host(host_id)).to match(released.call(0, 0))
+        expect(client.clear_locks_of_host(thread_host_id)).to match(released.call(2, 4))
         expect(client.locked?('of.thread')).to eq(false)
       end
 
@@ -7168,9 +7162,9 @@ RSpec.shared_examples 'redis_queued_locks' do
           expect(redis.call('ZRANGE', lock_queue, '0', '-1')).to match_array(foreign)
         end
         # NOTE: they are dropped by the acquirer id (the member itself)
-        expect(client.clear_locks_of_acquirer(acquirer_id: 'foo')).to match(released.call(1, 4))
+        expect(client.clear_locks_of_acquirer('foo')).to match(released.call(1, 4))
         expect(
-          client.clear_locks_of_acquirer(acquirer_id: "\xFFreader".b)
+          client.clear_locks_of_acquirer("\xFFreader".b)
         ).to match(released.call(0, 4))
         expect(client.keys).to be_empty
       end
@@ -10858,11 +10852,11 @@ RSpec.describe RedisQueuedLocks do
         })
         expect(client.clear_locks).to match({ ok: true, result: hash_including(rel_key_cnt: 0) })
         client.lock('idx.ops.of', ttl: 100_000)
-        expect(client.clear_locks_of_acquirer(acquirer_id:)).to match({
+        expect(client.clear_locks_of_acquirer(acquirer_id)).to match({
           ok: true, result: match({ rel_key_cnt: 1, tch_queue_cnt: 0, rel_time: be_a(Numeric) })
         })
         client.lock('idx.ops.of', rw_mode: :read, ttl: 100_000)
-        expect(client.clear_locks_of_host(host_id:)).to match({
+        expect(client.clear_locks_of_host(host_id)).to match({
           ok: true, result: match({ rel_key_cnt: 1, tch_queue_cnt: 0, rel_time: be_a(Numeric) })
         })
         expect(commands).to include('ZSCAN')
@@ -11060,11 +11054,11 @@ RSpec.describe RedisQueuedLocks do
         )
         expect(client.clear_locks).to match({ ok: true, result: hash_including(rel_key_cnt: 1) })
         client.lock('noidx.of', ttl: 100_000)
-        expect(client.clear_locks_of_acquirer(acquirer_id:)).to match(
+        expect(client.clear_locks_of_acquirer(acquirer_id)).to match(
           { ok: true, result: hash_including(rel_key_cnt: 1) }
         )
         client.lock('noidx.of', rw_mode: :read, ttl: 100_000)
-        expect(client.clear_locks_of_host(host_id:)).to match(
+        expect(client.clear_locks_of_host(host_id)).to match(
           { ok: true, result: hash_including(rel_key_cnt: 1) }
         )
         expect(commands.map(&:first)).to include('SCAN')
@@ -11144,11 +11138,11 @@ RSpec.describe RedisQueuedLocks do
         })
         expect(redis.call('EXISTS', 'rql:lock:idx.inf')).to eq(0)
         write_lock.call
-        expect(client.clear_locks_of_acquirer(acquirer_id:)).to match({
+        expect(client.clear_locks_of_acquirer(acquirer_id)).to match({
           ok: true, result: hash_including(rel_key_cnt: 1)
         })
         write_lock.call
-        expect(client.clear_locks_of_host(host_id:)).to match({
+        expect(client.clear_locks_of_host(host_id)).to match({
           ok: true, result: hash_including(rel_key_cnt: 1)
         })
         write_lock.call

@@ -1356,7 +1356,7 @@ class RedisQueuedLocks::Client
   # Identifiers can be extracted via `#current_acquirer_id` or from the lock data
   # (`#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`).
   #
-  # @option acquirer_id [String] Acquirer identifier whose locks/requests should be released.
+  # @param acquirer_id [String] Acquirer identifier whose locks/requests should be released.
   # @option lock_scan_size [Integer]
   # @option queue_scan_size [Integer]
   # @option logger [::Logger,#debug]
@@ -1374,7 +1374,7 @@ class RedisQueuedLocks::Client
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
   # @example Release locks of the current acquirer (any host):
-  #   client.clear_locks_of_acquirer(acquirer_id: client.current_acquirer_id)
+  #   client.clear_locks_of_acquirer(client.current_acquirer_id)
   #
   # @see #clear_locks_of
   # @see #clear_locks_of_host
@@ -1383,7 +1383,7 @@ class RedisQueuedLocks::Client
   # @api public
   # @since 2.1.0
   def clear_locks_of_acquirer(
-    acquirer_id:,
+    acquirer_id,
     lock_scan_size: config['clear_locks_of__lock_scan_size'],
     queue_scan_size: config['clear_locks_of__queue_scan_size'],
     logger: config['logger'],
@@ -1434,7 +1434,7 @@ class RedisQueuedLocks::Client
   # Identifiers can be extracted via `#current_host_id`, `#possible_host_ids` or from the lock data
   # (`#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`).
   #
-  # @option host_id [String] Host identifier whose locks/requests should be released.
+  # @param host_id [String] Host identifier whose locks/requests should be released.
   # @option lock_scan_size [Integer]
   # @option queue_scan_size [Integer]
   # @option logger [::Logger,#debug]
@@ -1452,7 +1452,7 @@ class RedisQueuedLocks::Client
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
   # @example Release locks of the current host:
-  #   client.clear_locks_of_host(host_id: client.current_host_id)
+  #   client.clear_locks_of_host(client.current_host_id)
   #
   # @see #clear_locks_of
   # @see #clear_locks_of_acquirer
@@ -1462,7 +1462,7 @@ class RedisQueuedLocks::Client
   # @api public
   # @since 2.1.0
   def clear_locks_of_host(
-    host_id:,
+    host_id,
     lock_scan_size: config['clear_locks_of__lock_scan_size'],
     queue_scan_size: config['clear_locks_of__queue_scan_size'],
     logger: config['logger'],

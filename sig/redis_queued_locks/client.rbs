@@ -310,7 +310,7 @@ module RedisQueuedLocks
     alias release_current_locks clear_current_locks
 
     def clear_locks_of_acquirer: (
-      acquirer_id: String,
+      String acquirer_id,
       ?lock_scan_size: Integer,
       ?queue_scan_size: Integer,
       ?logger: RQL::loggerObj,
@@ -328,7 +328,7 @@ module RedisQueuedLocks
     alias release_locks_of_acquirer clear_locks_of_acquirer
 
     def clear_locks_of_host: (
-      host_id: String,
+      String host_id,
       ?lock_scan_size: Integer,
       ?queue_scan_size: Integer,
       ?logger: RQL::loggerObj,

@@ -114,7 +114,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
       if !refused_acquirer_id.is_a?(::String) || refused_acquirer_id.empty?
         raise(
           RedisQueuedLocks::ArgumentError,
-          "`:acquirer_id` argument should be a non-empty String, " \
+          "`acquirer_id` argument should be a non-empty String, " \
           "got #{refused_acquirer_id.inspect}."
         )
       end
