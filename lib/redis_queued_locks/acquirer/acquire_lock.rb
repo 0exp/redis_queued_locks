@@ -204,7 +204,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
     #
     # @api private
     # @since 1.0.0
-    # @version 1.24.0
+    # @version 2.1.0
     def acquire_lock(
       redis,
       lock_name,
@@ -666,7 +666,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
               if raise_errors
                 raise(
                   RedisQueuedLocks::LockAlreadyObtainedError,
-                  "Lock \"#{lock_key}\" is already obtained."
+                  "Lock #{lock_key.inspect} is already obtained."
                 )
               end
             when :conflict_dead_lock # Step 2.2.b: fail after dead lock
@@ -678,8 +678,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock
               if raise_errors
                 raise(
                   RedisQueuedLocks::ConflictLockObtainError,
-                  "Lock Conflict: trying to acquire the lock \"#{lock_key}\" " \
-                  "that is already acquired by the current acquirer (acq_id: \"#{acquirer_id}\")."
+                  "Lock Conflict: trying to acquire the lock #{lock_key.inspect} that is " \
+                  "already acquired by the current acquirer (acq_id: #{acquirer_id.inspect})."
                 )
               end
             when :conflict_lock_upgrade # Step 2.2.c (RW): fail after lock upgrade attempt
@@ -691,8 +691,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock
               if raise_errors
                 raise(
                   RedisQueuedLocks::ConflictLockObtainError,
-                  "Lock Conflict: trying to acquire the write lock \"#{lock_key}\" " \
-                  "while the current acquirer holds its read lock (acq_id: \"#{acquirer_id}\"): " \
+                  "Lock Conflict: trying to acquire the write lock #{lock_key.inspect} while " \
+                  "the current acquirer holds its read lock (acq_id: #{acquirer_id.inspect}): " \
                   "read-to-write lock upgrade is not supported " \
                   "(conflict strategy: :#{conflict_strategy})."
                 )
@@ -708,7 +708,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
                 if raise_errors
                   raise(
                     RedisQueuedLocks::LockAlreadyObtainedError,
-                    "Lock \"#{lock_key}\" is already obtained."
+                    "Lock #{lock_key.inspect} is already obtained."
                   )
                 end
               else
@@ -721,7 +721,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
                   if raise_errors
                     raise(
                       RedisQueuedLocks::LockAcquirementRetryLimitError,
-                      "Failed to acquire the lock \"#{lock_key}\" " \
+                      "Failed to acquire the lock #{lock_key.inspect} " \
                       "for the given retry_count limit (#{retry_count} times)."
                     )
                   end

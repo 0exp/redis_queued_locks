@@ -627,6 +627,51 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
     end
 
+    specify '#lock_series: lock names with non-ASCII symbols in different encodings' do
+      # NOTE: a lock name with non-UTF-8 bytes is a binary string: it can not be concatenated with
+      #   a UTF-8 lock name with non-ASCII symbols (`Encoding::CompatibilityError`): the description
+      #   of the series joins the bytes of the lock keys, the errors show the keys with `inspect`;
+      client = RedisQueuedLocks::Client.new(redis)
+      holder_client = RedisQueuedLocks::Client.new(redis)
+      binary_name = "\xFFbinary".b
+
+      aggregate_failures 'timed series' do
+        expect(
+          client.lock_series('ключ', binary_name, ttl: 5_000, timed: true) { :done }
+        ).to eq(:done)
+        expect do
+          client.lock_series('ключ', binary_name, ttl: 100, timed: true) { sleep(2) }
+        end.to raise_error(RedisQueuedLocks::TimedBlockExceedsLockTtlError) do |error|
+          expect(error.message).to include(
+            '(lock: "rql:lock:\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87, rql:lock:\xFFbinary", ttl: 100,'
+          )
+        end
+        expect(client.keys).to be_empty
+      end
+
+      holder_client.lock(binary_name, ttl: 10_000)
+      aggregate_failures 'errors of the blocked series' do
+        expect do
+          client.lock_series!('ключ', binary_name, fail_fast: true)
+        end.to raise_error(
+          RedisQueuedLocks::LockAlreadyObtainedError,
+          'Lock "rql:lock:\xFFbinary" is already obtained.'
+        )
+        expect do
+          client.lock_series!(
+            'ключ', binary_name, timeout: 1, retry_count: nil, detailed_acq_timeout_error: true
+          )
+        end.to raise_error(RedisQueuedLocks::LockAcquirementTimeoutError) do |error|
+          expect(error.message).to include(
+            '(blocked by "rql:lock:\xFFbinary") for the given <1 seconds> timeout. Details: '
+          )
+        end
+      end
+
+      holder_client.unlock(binary_name)
+      expect(client.keys).to be_empty
+    end
+
     specify '#lock_series: the failed series leaves no lock requests in the queues' do
       holder_client = RedisQueuedLocks::Client.new(redis)
       client = RedisQueuedLocks::Client.new(redis) do |config|
@@ -6990,6 +7035,85 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(redis.call('EXISTS', readers_key, read_lock_key)).to eq(0)
         expect(client.keys).to be_empty
       end
+    end
+
+    specify 'a binary lock name with a non-ASCII acquirer identity: read locks and errors' do
+      # NOTE: a custom identity with non-ASCII symbols gives UTF-8 acquirer ids, a lock name with
+      #   non-UTF-8 bytes is a binary string: they can not be concatenated (`Encoding::
+      #   CompatibilityError`): the read lock data key is built from their bytes, the errors show
+      #   the lock key and the ids with `inspect`;
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['uniq_identifier'] = -> { 'сервис' }
+      end
+      lock_name = "\xFFbinary".b
+      lock_key = "rql:lock:\xFFbinary".b
+      acquirer_id = client.current_acquirer_id
+      host_id = client.current_host_id
+      expect(acquirer_id).to end_with('/сервис')
+      # NOTE: the bytes of the binary lock key are escaped in the errors
+      expect(lock_key.inspect).to eq('"rql:lock:\xFFbinary"')
+
+      aggregate_failures 'read lock' do
+        lock_info = client.lock(lock_name, rw_mode: :read, ttl: 5_000) do
+          client.lock_info(lock_name)
+        end
+        expect(lock_info).to match({
+          'lock_key' => lock_key,
+          'rw_mode' => 'read',
+          'rem_ttl' => be_a(Integer),
+          'readers' => [
+            {
+              'acq_id' => acquirer_id, 'hst_id' => host_id, 'ts' => be_a(Float),
+              'ini_ttl' => 5_000, 'rem_ttl' => be_a(Integer)
+            }
+          ]
+        })
+        expect(client.keys).to be_empty
+      end
+
+      aggregate_failures 'errors' do
+        expect do
+          client.lock!(lock_name, conflict_strategy: :dead_locking) do
+            client.lock!(lock_name, conflict_strategy: :dead_locking) { nil }
+          end
+        end.to raise_error(
+          RedisQueuedLocks::ConflictLockObtainError,
+          "Lock Conflict: trying to acquire the lock #{lock_key.inspect} that is already " \
+          "acquired by the current acquirer (acq_id: #{acquirer_id.inspect})."
+        )
+        expect do
+          client.lock!(lock_name, rw_mode: :read, conflict_strategy: :work_through) do
+            client.lock!(lock_name, conflict_strategy: :work_through) { nil }
+          end
+        end.to raise_error(
+          RedisQueuedLocks::ConflictLockObtainError,
+          "Lock Conflict: trying to acquire the write lock #{lock_key.inspect} while the " \
+          "current acquirer holds its read lock (acq_id: #{acquirer_id.inspect}): " \
+          "read-to-write lock upgrade is not supported (conflict strategy: :work_through)."
+        )
+        expect do
+          client.lock!(lock_name, ttl: 100, timed: true) { sleep(2) }
+        end.to raise_error(
+          RedisQueuedLocks::TimedBlockExceedsLockTtlError,
+          "Passed <timed> block of code exceeded the lock TTL (lock: #{lock_key.inspect}, " \
+          "ttl: 100, meta: <no-meta>, acq_id: #{acquirer_id.inspect}, hst_id: #{host_id.inspect})"
+        )
+        # NOTE: the lock is held by another acquirer (a thread) of the same identity: its lock
+        #   data with the non-ASCII acquirer id is shown in the details of the timeout error;
+        holder = Thread.new { client.lock(lock_name, ttl: 10_000) }.join
+        expect(holder.value).to match({ ok: true, result: be_a(Hash) })
+        expect do
+          client.lock!(lock_name, timeout: 1, retry_count: nil, detailed_acq_timeout_error: true)
+        end.to raise_error(RedisQueuedLocks::LockAcquirementTimeoutError) do |error|
+          expect(error.message).to start_with(
+            "Failed to acquire the lock #{lock_key.inspect} for the given <1 seconds> timeout. " \
+            "Details: <Lock Data> => "
+          )
+        end
+      end
+
+      client.unlock(lock_name)
+      expect(client.keys).to be_empty
     end
 
     specify 'zombie read locks' do

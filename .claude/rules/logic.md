@@ -80,6 +80,10 @@ Related rule files (loaded for narrower paths):
     - has a `# NOTE: (debug)` comment in its YARD block: that it is not used by the library and what it checks (with a console example);
     - is correct for every key family it can get (write and read keys), has the full YARD block, the RBS signature and a spec;
     - is not a dead code finding; an unused method without the `(debug)` note is dead code (remove it); a debug method that the library starts to use loses the note.
+18. Strings of different encodings: lock names are arbitrary strings (the user's; from Redis: UTF-8, or binary with non-UTF-8 bytes), acquirer ids are ASCII by default (a custom `uniq_identifier` can give non-ASCII symbols), manual writes put any bytes into the queues and registries; two strings with non-ASCII bytes in different encodings (UTF-8 and binary) can not be concatenated (`Encoding::CompatibilityError`):
+    - a key with two variable parts is built only by its `Resource.prepare_*` helper (`prepare_read_lock_key`: the bytes of the pair when their encodings are incompatible), never by an own interpolation;
+    - exception messages interpolate string values (lock keys and names, acquirer and host ids) with `inspect`, never in hand-written quotes: `#{lock_key.inspect}` gives the same quotes, escapes binary bytes and keeps all parts in one encoding; data dumps are `inspect`ed; the lock keys of a series in one string: `LockSeries.join_lock_keys` (it joins their bytes when they are incompatible);
+    - known limitation: log lines interpolate these values as is, so a line that combines such strings (a binary lock key with a non-ASCII acquirer id, a lock key with the inspected keys of its series, a request of manual writes) is lost: the visitors (`rescue nil`) and `run_non_critical` swallow the error, the operation is not affected.
 
 ## Recommendations (proposed, not yet project policy)
 Apply to new or touched code; don't refactor existing code for these unless asked.

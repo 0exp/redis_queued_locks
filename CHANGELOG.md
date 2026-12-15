@@ -9,8 +9,10 @@
 ### Fixed
 - the zombie flushing (`#flush_zombies` and the swarm), `#zombie_locks`/`#zombie_acquirers`/`#zombies_info` and `#lock_info`/`#locks_info`
   could fail on lock queue and readers registry members that are not RQL acquirer ids (manual writes);
-- `#lock_info`/`#locks_info`, `#keys`, `#unlock`, `#clear_locks` and `#extend_lock_ttl(all_read_locks: true)` could fail on readers registry
-  members with non-UTF-8 bytes (manual writes) of locks with non-ASCII names;
+- read lock operations (obtaining, info, `#keys`, release, extension) could fail with `Encoding::CompatibilityError` on a lock name and an acquirer id
+  with non-ASCII bytes in different encodings (a binary lock name with a non-ASCII `uniq_identifier`, a non-ASCII lock name with a binary readers registry member);
+- the lock acquirement errors (`#lock!`, `#lock_series!`, `timed` blocks) became `Encoding::CompatibilityError` on such strings and on lock
+  series names in different encodings (a `timed` series failed before the block); error messages show lock keys and ids with `inspect`;
 
 ## [2.0.0] - 2026-11-09
 ### Changed

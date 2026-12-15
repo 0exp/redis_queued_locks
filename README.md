@@ -3241,6 +3241,9 @@ There are no extensions at all, but the swarm has to run in your processes.
   - the **requested** mode in lock obtaining logs, try-lock logs (`try_lock.*`) and `fail_fast_or_limits_reached_or_deadlock__dequeue`;
   - the **held** mode in `expire_lock` and `decrease_lock` (the lock that is released or decreased: a reentrant read lock request
     under the write lock of the same acquirer holds the write lock);
+- a log line that combines strings with non-ASCII bytes in different encodings is skipped (the lock operation is not affected):
+  e.g. a lock name with non-UTF-8 bytes (a binary string) and the acquirer id of a `uniq_identifier` with non-ASCII symbols,
+  or lock names in UTF-8 and binary strings of one lock series;
 
 - default logs (raised from `#lock`/`#lock!`):
 

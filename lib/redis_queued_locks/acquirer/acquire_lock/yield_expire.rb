@@ -277,7 +277,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   #
   # @api private
   # @since 1.3.0
-  # @version 1.24.0
+  # @version 2.1.0
   # rubocop:disable Metrics/MethodLength
   def yield_with_timeout(
     timeout,
@@ -297,10 +297,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
       raise(
         RedisQueuedLocks::LockTtlTimeBudgetIsSpentError,
         "Passed <timed> block of code was not invoked: the time budget of the lock TTL is spent " \
-        "(lock: \"#{lock_key}\", ttl: #{lock_ttl}, " \
+        "(lock: #{lock_key.inspect}, ttl: #{lock_ttl}, " \
         "meta: #{meta ? meta.inspect : '<no-meta>'}, " \
-        "acq_id: \"#{acquirer_id}\", " \
-        "hst_id: \"#{host_id}\")"
+        "acq_id: #{acquirer_id.inspect}, " \
+        "hst_id: #{host_id.inspect})"
       )
     end
 
@@ -364,6 +364,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   #
   # @api private
   # @since 1.24.0
+  # @version 2.1.0
   def raise_timed_block_error(
     lock_key,
     lock_ttl,
@@ -374,10 +375,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
     meta
   )
     lock_details =
-      "(lock: \"#{lock_key}\", ttl: #{lock_ttl}, " \
+      "(lock: #{lock_key.inspect}, ttl: #{lock_ttl}, " \
       "meta: #{meta ? meta.inspect : '<no-meta>'}, " \
-      "acq_id: \"#{acquirer_id}\", " \
-      "hst_id: \"#{host_id}\")"
+      "acq_id: #{acquirer_id.inspect}, " \
+      "hst_id: #{host_id.inspect})"
 
     if lock_lease&.lost?
       raise(

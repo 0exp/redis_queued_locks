@@ -890,6 +890,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.1.0
   # rubocop:disable Metrics/MethodLength
   def report_lost_lock(lease, lock_index, time)
     interrupts_caller = false
@@ -912,7 +913,7 @@ class RedisQueuedLocks::LockKeeper
         interrupts_caller = true
       elsif lease.interruptible?
         unschedule(lease) if @leases.delete(lease)
-        lease.interrupt("The lock \"#{lease.lock_keys[lock_index]}\" is lost")
+        lease.interrupt("The lock #{lease.lock_keys[lock_index].inspect} is lost")
       elsif lease.all_locks_lost?
         unschedule(lease) if @leases.delete(lease)
       end
@@ -934,7 +935,7 @@ class RedisQueuedLocks::LockKeeper
 
     raise(
       RedisQueuedLocks::TimedLockIntermediateTimeoutError,
-      "The lock \"#{lease.lock_keys[lock_index]}\" is lost"
+      "The lock #{lease.lock_keys[lock_index].inspect} is lost"
     )
   end
   # rubocop:enable Metrics/MethodLength
