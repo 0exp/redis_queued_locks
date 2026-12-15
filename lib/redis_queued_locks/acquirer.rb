@@ -9,6 +9,8 @@ module RedisQueuedLocks::Acquirer
   require_relative 'acquirer/release_read_lock'
   require_relative 'acquirer/release_all_locks'
   require_relative 'acquirer/release_locks_of'
+  require_relative 'acquirer/release_locks_of_acquirer'
+  require_relative 'acquirer/release_locks_of_host'
   require_relative 'acquirer/is_locked'
   require_relative 'acquirer/is_queued'
   require_relative 'acquirer/lock_info'

@@ -78,6 +78,7 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
     `LockInfo.read_lock_info` ↔ `Locks.read_lock_info`; request formatting `QueueInfo.queue_info` ↔
     `Queues.extract_queues_info`;
   - `each_lock_name_batch` in `Locks`, `Queues`, `Keys`, `ReleaseAllLocks`, `ReleaseLocksOf`,
+    `ReleaseLocksOfAcquirer`, `ReleaseLocksOfHost`,
     `ClearDeadRequests` (inline iteration in `FlushZombies.flush_lock_index_zombies` and
     `ZombieInfo.each_lock_index_zombie_lock`); `ZombieInfo` lookups mirror `FlushZombies`;
   - `EXTEND_LOCK_PTTL` in `TryToLock` and `ExtendLockTTL`;
@@ -234,7 +235,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   in the same pipeline/transaction, after the key command; the obtaining `MULTI` indexes the lock itself; every
   extension is followed by `ZADD XX INCR` (the absolute extensions of `LockKeeper`: `ZADD XX GT` in their scripts);
   scores never decrease; names are removed only in the same `MULTI`
-  that deletes all their keys (`ReleaseLocksOf`, `YieldExpire` releases and `FlushZombies` never remove names).
+  that deletes all their keys (`ReleaseLocksOf`, `ReleaseLocksOfAcquirer`, `ReleaseLocksOfHost`, `YieldExpire` releases
+  and `FlushZombies` never remove names).
 - Lock index commands are conditional tails: reply positions never depend on the mode.
 - A new key family: distinct prefix `rql:lock_<kind>:<name>` (never a suffix of the name), bounded TTL in the
   enabled mode, covered by the index score, `Resource.lock_key_family`/`lock_name_from_key`, both lookups and
@@ -399,7 +401,7 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Unused `Resource` methods marked `# NOTE: (debug)` (manual runtime checks, `logic.md#17`); report a debug method
   only when it is wrong for a key family it can get.
 - Known limitations kept by the user: `YieldExpire` write release (`EXPIRE 0`) and ttl decrease without an owner
-  check (without `auto_extend`: a block with a lease must check the owner); `HMGET`→`DEL` without `WATCH` in `ReleaseLocksOf`/`FlushZombies`; `unlock` dropping the data of a reader
+  check (without `auto_extend`: a block with a lease must check the owner); `HMGET`/`HGET`→`DEL` without `WATCH` in `ReleaseLocksOf`/`ReleaseLocksOfAcquirer`/`ReleaseLocksOfHost`/`FlushZombies`; `unlock` dropping the data of a reader
   re-acquired between its two round trips; `zombie_acquirers` vs `flush_zombies` acquirer sets.
 - Known debt: `WithAcqTimeout` → `LockInfo`/`QueueInfo`; rspec-retry, disabled coverage minimum;
   `sleep(0.1)` readiness waits and missing logging in the swarm;

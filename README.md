@@ -40,6 +40,8 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
   - [clear_locks](#clear_locks---release-all-locks-and-lock-queues) (aka `release_locks`)
   - [clear_locks_of](#clear_locks_of) (aka `release_locks_of`)
   - [clear_current_locks](#clear_current_locks) (aka `release_current_locks`)
+  - [clear_locks_of_acquirer](#clear_locks_of_acquirer) (aka `release_locks_of_acquirer`)
+  - [clear_locks_of_host](#clear_locks_of_host) (aka `release_locks_of_host`)
   - [extend_lock_ttl](#extend_lock_ttl)
   - [locks](#locks---get-list-of-obtained-locks)
   - [queues](#queues---get-list-of-lock-request-queues)
@@ -102,6 +104,8 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
     - ["redis_queued_locks.explicit_read_lock_release"](#redis_queued_locksexplicit_read_lock_release)
     - ["redis_queued_locks.explicit_all_locks_release"](#redis_queued_locksexplicit_all_locks_release)
     - ["redis_queued_locks.release_locks_of"](#redis_queued_locksrelease_locks_of)
+    - ["redis_queued_locks.release_locks_of_acquirer"](#redis_queued_locksrelease_locks_of_acquirer)
+    - ["redis_queued_locks.release_locks_of_host"](#redis_queued_locksrelease_locks_of_host)
     - ["redis_queued_locks.extend_lock_ttl"](#redis_queued_locksextend_lock_ttl)
     - ["redis_queued_locks.clear_dead_requests"](#redis_queued_locksclear_dead_requests)
     - ["redis_queued_locks.reindex_locks"](#redis_queued_locksreindex_locks)
@@ -384,7 +388,8 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   config['lock_release_batch_size'] = 100
 
   # (default: 300)
-  # - how many items will be released at a time in #clear_locks_of and in #clear_current_locks methods (uses SCAN for batch extraction and DEL for batch deletion);
+  # - how many items will be released at a time in #clear_locks_of, #clear_current_locks, #clear_locks_of_acquirer and #clear_locks_of_host methods
+  #   (uses SCAN for batch extraction and DEL for batch deletion);
   # - (the enabled lock index) how many locks (lock names of the lock index) will be processed at a time
   #   (the ZSCAN count of the lock index pass, DEL for batch deletion);
   # - affects the ruby's memory (cuz this batch will be stored in Set object in first, and then will be splatted to the DEL redis method invocation) (configure thoughtfully);
@@ -393,7 +398,8 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   config['clear_locks_of__lock_scan_size'] = 300
 
   # (default: 300)
-  # - how many lock queues will be processed in one round trip in #clear_locks_of and in #clear_current_locks methods
+  # - how many lock queues will be processed in one round trip in #clear_locks_of, #clear_current_locks and #clear_locks_of_acquirer methods
+  #   (two round trips in #clear_locks_of_host: the queued acquirers, then the removal)
   #   (lock queues are found by the same SCAN pass as locks or derived from the lock names of the same lock index pass);
   # - affects the performance of your Redis (configure thoughtfully);
   # - should be a positive Integer
@@ -415,7 +421,7 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
 
   # (boolean) (default: false)
   # - find locks via the lock index (`rql:index:locks`) instead of the full Redis keyspace `SCAN` in all lock-iterating operations
-  #   (the swarm, #locks, #queues, #keys, #clear_locks, #clear_locks_of, #clear_dead_requests, ...);
+  #   (the swarm, #locks, #queues, #keys, #clear_locks, #clear_locks_of, #clear_locks_of_acquirer, #clear_locks_of_host, #clear_dead_requests, ...);
   # - the lock index is maintained by the lock acquirement itself only when it is enabled;
   # - the client-wide mode (not a per-call option): use the same value on all your processes that share the Redis database;
   #   after enabling invoke `#reindex_locks` once (see the "Lock Index" documentation section);
@@ -481,6 +487,8 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   #   - "[redis_queued_locks.explicit_read_lock_release]" (logs "lock_key", "acq_id", "lock_res", "rel_time", "at");
   #   - "[redis_queued_locks.explicit_all_locks_release]" (logs "at", "rel_time", "rel_key_cnt");
   #   - "[redis_queued_locks.release_locks_of]" (logs "at", "hst_id", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+  #   - "[redis_queued_locks.release_locks_of_acquirer]" (logs "at", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+  #   - "[redis_queued_locks.release_locks_of_host]" (logs "at", "hst_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
   #   - "[redis_queued_locks.extend_lock_ttl]" (logs "lock_key", "rw_mode", "all_read_locks", "ext_ttl", "extended_locks_count", "ext_time", "at");
   #   - "[redis_queued_locks.clear_dead_requests]" (logs "dead_ttl", "prc_queue_cnt", "rel_time", "at");
   #   - "[redis_queued_locks.reindex_locks]" (logs "idx_key_cnt", "idx_time", "at");
@@ -579,6 +587,8 @@ end
 - [clear_locks](#clear_locks---release-all-locks-and-lock-queues) (aka `release_locks`)
 - [clear_locks_of](#clear_locks_of) (aka `release_locks_of`)
 - [clear_current_locks](#clear_current_locks) (aka `release_current_locks`)
+- [clear_locks_of_acquirer](#clear_locks_of_acquirer) (aka `release_locks_of_acquirer`)
+- [clear_locks_of_host](#clear_locks_of_host) (aka `release_locks_of_host`)
 - [extend_lock_ttl](#extend_lock_ttl)
 - [locks](#locks---get-list-of-obtained-locks)
 - [queues](#queues---get-list-of-lock-request-queues)
@@ -1960,6 +1970,183 @@ rql.release_locks_of(host_id: rql.current_host_id, acquirer_id: rql.current_acqu
 
 ---
 
+#### #clear_locks_of_acquirer
+
+<sup>\[[back to top](#usage)\]</sup>
+
+- release all locks (write locks and read locks) of the passed acquirer and remove this acquirer from all lock queues (write and read),
+  whatever its host is (locks will be released first);
+- unlike `#clear_locks_of` it needs no host identifier: other acquirers of the same host (other fibers of the thread) are not touched;
+- this is a cleanup helper intended for operational and debugging scenarios (for example: a thread/fiber is killed and you need to
+  cleanup all RQL locks and lock requests it left);
+- acquirer identifiers can be extracted via:
+  - `#current_acquirer_id`
+  - from lock data (extracted via `#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`);
+- known limitation (the same as `#clear_locks_of`): a write lock owner is checked and the lock is deleted in two round trips
+  without `WATCH`: a lock re-acquired in between by another acquirer can be deleted;
+- produces `"redis_queued_locks.release_locks_of_acquirer"` instrumentation event;
+- accepts:
+  - `:acquirer_id` - (required) `[String]`
+    - acquirer indentifier whose locks we want to release and which we want to remove from all locks queues;
+    - a non-empty String (`RedisQueuedLocks::ArgumentError` otherwise);
+  - `:lock_scan_size` - (optional) `[Integer]`
+    - how many items will be released at a time (uses one `SCAN` pass for batch extraction and `DEL` for batch deletion);
+    - (the enabled [Lock Index](#lock-index)) how many locks will be processed at a time (one `ZSCAN` pass over the lock index
+      for batch extraction and `DEL` for batch deletion);
+    - pre-configuerd value in `config['clear_locks_of__lock_scan_size']`;
+  - `:queue_scan_size` - (optional) `[Integer]`
+    - how many lock queues will be processed in one round trip (lock queues are found by the same `SCAN` pass as locks or
+      derived from the lock names of the same lock index pass);
+    - pre-configuerd value in `config['clear_locks_of__queue_scan_size']`;
+  - `:logger` - (optional) `[::Logger,#debug]`
+    - custom logger object;
+    - pre-configured value in `config['logger']`;
+  - `:instrumenter` - (optional) `[#notify]`
+    - custom instrumenter object;
+    - pre-configured value in `config['instrumenter']`;
+  - `:instrument` - (optional) `[NilClass,Any]`
+    - custom instrumentation data wich will be passed to the instrumenter's payload with `:instrument` key;
+  - `:log_sampling_enabled` - (optional) `[Boolean]`
+    - enables **log sampling**;
+    - pre-configured in `config['log_sampling_enabled']`;
+  - `:log_sampling_percent` - (optional) `[Integer]`
+    - **log sampling**:the percent of cases that should be logged;
+    - pre-configured in `config['log_sampling_percent']`;
+  - `:log_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Logging::Sampler>]`
+    - **log sampling**: percent-based log sampler that decides should be RQL case logged or not;
+    - pre-configured in `config['log_sampler']`;
+  - `log_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be logged despite the enabled log sampling;
+    - makes sense when log sampling is enabled;
+    - `false` by default;
+  - `:instr_sampling_enabled` - (optional) `[Boolean]`
+    - enables **instrumentaion sampling**;
+    - pre-configured in `config['instr_sampling_enabled']`;
+  - `instr_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be instrumented;
+    - pre-configured in `config['instr_sampling_percent']`;
+  - `instr_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]`
+    - percent-based log sampler that decides should be RQL case instrumented or not;
+    - pre-configured in `config['instr_sampler']`;
+  - `instr_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
+    - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+- returns:
+  - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
+  - result data:
+    - `:rel_time` - `Numeric` - time spent;
+    - `:rel_key_cnt` - `Integer` - the count of released locks (write locks and read locks);
+    - `:tch_queue_cnt` - `Integer` - the count of touched (modified) queues (the number of queues from which the acquirer was removed);
+
+```ruby
+rql.clear_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f09d8c3420")
+# -- or (alias) --
+rql.release_locks_of_acquirer(acquirer_id: "rql:acq:41478/4320/4340/4360/848818f09d8c3420")
+
+# -> result
+{
+  ok: true,
+  result: {
+    rel_key_cnt: 3,
+    tch_queue_cnt: 2,
+    rel_time: 0.1
+  }
+}
+```
+
+---
+
+#### #clear_locks_of_host
+
+<sup>\[[back to top](#usage)\]</sup>
+
+- release all locks (write locks and read locks) of all acquirers of the passed host and remove the requests of these acquirers
+  from all lock queues (write and read) (locks will be released first);
+- a host is a thread of a process/ractor (`rql:hst:<process>/<thread>/<ractor>/<identity>`), its acquirers are the fibers of
+  this thread (`rql:acq:<process>/<thread>/<fiber>/<ractor>/<identity>`): the host of a read lock and of a lock request is derived
+  from its acquirer id (members that are not RQL acquirer ids never belong to a host);
+- this is a cleanup helper intended for operational and debugging scenarios (for example: a thread is killed and you need to
+  cleanup all RQL locks and lock requests of its fibers);
+- host identifiers can be extracted via:
+  - `#current_host_id`
+  - `#possible_host_ids`
+  - from lock data (extracted via `#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`);
+- known limitation (the same as `#clear_locks_of`): a write lock owner is checked and the lock is deleted in two round trips
+  without `WATCH`: a lock re-acquired in between by another acquirer can be deleted;
+- produces `"redis_queued_locks.release_locks_of_host"` instrumentation event;
+- accepts:
+  - `:host_id` - (required) `[String]`
+    - host indentifier whose locks (of all its acquirers) we want to release and whose requests we want to remove from all locks queues;
+    - a non-empty String (`RedisQueuedLocks::ArgumentError` otherwise);
+  - `:lock_scan_size` - (optional) `[Integer]`
+    - how many items will be released at a time (uses one `SCAN` pass for batch extraction and `DEL` for batch deletion);
+    - (the enabled [Lock Index](#lock-index)) how many locks will be processed at a time (one `ZSCAN` pass over the lock index
+      for batch extraction and `DEL` for batch deletion);
+    - pre-configuerd value in `config['clear_locks_of__lock_scan_size']`;
+  - `:queue_scan_size` - (optional) `[Integer]`
+    - how many lock queues will be processed in two round trips (the queued acquirers, then the removal) (lock queues are found by the same `SCAN` pass as locks or
+      derived from the lock names of the same lock index pass);
+    - pre-configuerd value in `config['clear_locks_of__queue_scan_size']`;
+  - `:logger` - (optional) `[::Logger,#debug]`
+    - custom logger object;
+    - pre-configured value in `config['logger']`;
+  - `:instrumenter` - (optional) `[#notify]`
+    - custom instrumenter object;
+    - pre-configured value in `config['instrumenter']`;
+  - `:instrument` - (optional) `[NilClass,Any]`
+    - custom instrumentation data wich will be passed to the instrumenter's payload with `:instrument` key;
+  - `:log_sampling_enabled` - (optional) `[Boolean]`
+    - enables **log sampling**;
+    - pre-configured in `config['log_sampling_enabled']`;
+  - `:log_sampling_percent` - (optional) `[Integer]`
+    - **log sampling**:the percent of cases that should be logged;
+    - pre-configured in `config['log_sampling_percent']`;
+  - `:log_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Logging::Sampler>]`
+    - **log sampling**: percent-based log sampler that decides should be RQL case logged or not;
+    - pre-configured in `config['log_sampler']`;
+  - `log_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be logged despite the enabled log sampling;
+    - makes sense when log sampling is enabled;
+    - `false` by default;
+  - `:instr_sampling_enabled` - (optional) `[Boolean]`
+    - enables **instrumentaion sampling**;
+    - pre-configured in `config['instr_sampling_enabled']`;
+  - `instr_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be instrumented;
+    - pre-configured in `config['instr_sampling_percent']`;
+  - `instr_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]`
+    - percent-based log sampler that decides should be RQL case instrumented or not;
+    - pre-configured in `config['instr_sampler']`;
+  - `instr_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
+    - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+- returns:
+  - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
+  - result data:
+    - `:rel_time` - `Numeric` - time spent;
+    - `:rel_key_cnt` - `Integer` - the count of released locks (write locks and read locks);
+    - `:tch_queue_cnt` - `Integer` - the count of touched (modified) queues (the number of queues from which the requests of the host were removed);
+
+```ruby
+rql.clear_locks_of_host(host_id: "rql:hst:41478/4320/4360/848818f09d8c3420")
+# -- or (alias) --
+rql.release_locks_of_host(host_id: "rql:hst:41478/4320/4360/848818f09d8c3420")
+
+# -> result
+{
+  ok: true,
+  result: {
+    rel_key_cnt: 5,
+    tch_queue_cnt: 4,
+    rel_time: 0.2
+  }
+}
+```
+
+---
+
 #### #extend_lock_ttl
 
 <sup>\[[back to top](#usage)\]</sup>
@@ -2355,7 +2542,7 @@ rql.clear_dead_requests(dead_ttl: 60 * 60 * 1000, by_priority: true)
   to the lock index (see [Lock Index](#lock-index));
 - invoke it once after the lock index is enabled (`config['lock_index_enabled'] = true`) on **all** your processes: with the
   enabled lock index all lock-iterating operations (the swarm, `#locks`, `#queues`, `#keys`, `#clear_locks`, `#clear_locks_of`,
-  `#clear_dead_requests`, ...) find locks via the lock index only;
+  `#clear_locks_of_acquirer`, `#clear_locks_of_host`, `#clear_dead_requests`, ...) find locks via the lock index only;
 - works regardless of `config['lock_index_enabled']` (it is not needed while the lock index is disabled: the lock index is
   neither used nor maintained then);
 - one `SCAN` pass over the RQL keys (`rql:lock*`) with pipelined batches (two round trips per batch);
@@ -2783,7 +2970,7 @@ rql.possible_host_ids
   the full keyspace `SCAN`: their cost depends on the number of your locks only (not on the size of your Redis database):
   - the swarm: `#flush_zombies`, the zombie flusher, `#zombie_locks`, `#zombie_acquirers`, `#zombies_info`;
   - `#locks`/`#locks_info`, `#queues`/`#queues_info`, `#keys`, `#clear_locks`, `#clear_locks_of`/`#clear_current_locks`,
-    `#clear_dead_requests`;
+    `#clear_locks_of_acquirer`, `#clear_locks_of_host`, `#clear_dead_requests`;
   - only [#reindex_locks](#reindex_locks) scans the keyspace (it adds the keys without the lock index entries to the lock index);
 - the index is maintained by the lock acquirement itself (no background jobs, no additional Redis round trips):
   - each lock request adds the lock name to the index (`ZADD GT` with the queue ttl), sets the lock request queue TTL
@@ -3322,6 +3509,8 @@ There are no extensions at all, but the swarm has to run in your processes.
 "[redis_queued_locks.explicit_read_lock_release]" # (logs "lock_key", "acq_id", "lock_res", "rel_time", "at");
 "[redis_queued_locks.explicit_all_locks_release]" # (logs "at", "rel_time", "rel_key_cnt");
 "[redis_queued_locks.release_locks_of]" # (logs "at", "hst_id", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+"[redis_queued_locks.release_locks_of_acquirer]" # (logs "at", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+"[redis_queued_locks.release_locks_of_host]" # (logs "at", "hst_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
 "[redis_queued_locks.extend_lock_ttl]" # (logs "lock_key", "rw_mode", "all_read_locks", "ext_ttl", "extended_locks_count", "ext_time", "at");
 "[redis_queued_locks.clear_dead_requests]" # (logs "dead_ttl", "prc_queue_cnt", "rel_time", "at");
 "[redis_queued_locks.reindex_locks]" # (logs "idx_key_cnt", "idx_time", "at");
@@ -3382,6 +3571,8 @@ There are no extensions at all, but the swarm has to run in your processes.
 #   - "[redis_queued_locks.explicit_read_lock_release]" (logs "lock_key", "acq_id", "lock_res", "rel_time", "at");
 #   - "[redis_queued_locks.explicit_all_locks_release]" (logs "at", "rel_time", "rel_key_cnt");
 #   - "[redis_queued_locks.release_locks_of]" (logs "at", "hst_id", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+#   - "[redis_queued_locks.release_locks_of_acquirer]" (logs "at", "acq_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
+#   - "[redis_queued_locks.release_locks_of_host]" (logs "at", "hst_id", "rel_time", "rel_key_cnt", "tch_queue_cnt");
 #   - "[redis_queued_locks.extend_lock_ttl]" (logs "lock_key", "rw_mode", "all_read_locks", "ext_ttl", "extended_locks_count", "ext_time", "at");
 #   - "[redis_queued_locks.clear_dead_requests]" (logs "dead_ttl", "prc_queue_cnt", "rel_time", "at");
 #   - "[redis_queued_locks.reindex_locks]" (logs "idx_key_cnt", "idx_time", "at");
@@ -3535,6 +3726,8 @@ List of instrumentation events
 - ["redis_queued_locks.explicit_read_lock_release"](#redis_queued_locksexplicit_read_lock_release)
 - ["redis_queued_locks.explicit_all_locks_release"](#redis_queued_locksexplicit_all_locks_release)
 - ["redis_queued_locks.release_locks_of"](#redis_queued_locksrelease_locks_of)
+- ["redis_queued_locks.release_locks_of_acquirer"](#redis_queued_locksrelease_locks_of_acquirer)
+- ["redis_queued_locks.release_locks_of_host"](#redis_queued_locksrelease_locks_of_host)
 - ["redis_queued_locks.extend_lock_ttl"](#redis_queued_locksextend_lock_ttl)
 - ["redis_queued_locks.clear_dead_requests"](#redis_queued_locksclear_dead_requests)
 - ["redis_queued_locks.reindex_locks"](#redis_queued_locksreindex_locks)
@@ -3546,7 +3739,8 @@ lock releases nothing and has no release log):
   series is obtained, not obtained, held and released);
 - the lock auto extending: each extension of each lock and its failures (from the background thread, see [Lock Auto Extending](#lock-auto-extending));
 - each operation that changes Redis keys (`#unlock`, `#unlock_read`, `#clear_locks`, `#clear_locks_of`/`#clear_current_locks`,
-  `#extend_lock_ttl`, `#clear_dead_requests`, `#reindex_locks`): one event with the time of the whole operation;
+  `#clear_locks_of_acquirer`, `#clear_locks_of_host`, `#extend_lock_ttl`, `#clear_dead_requests`, `#reindex_locks`): one event
+  with the time of the whole operation;
 - lock information queries (`#lock_info`, `#locks`, `#queues`, `#keys`, ...) are not instrumented;
 - the swarm (`#probe_hosts`, `#flush_zombies` and the swarm elements) is not instrumented yet;
 
@@ -3875,6 +4069,30 @@ Detalized event semantics and payload structure:
   - `:tch_queue_cnt` - `:integer` - the number of queues (write and read lock request queues) from which the concrete host/acquirer was removed;
   - `:instrument` - `nil`/`Any` - custom data passed to the `#clear_locks_of`/`#clear_current_locks` method as `:instrument` attribute;
 
+##### `"redis_queued_locks.release_locks_of_acquirer"`
+- <sup>\[[back to the list](#instrumentation-events)\]</sup>
+- an event signalizes about the released locks (and removement from lock queues) of the concrete acquirer (whatever its host is);
+- raised from `#clear_locks_of_acquirer` (`#release_locks_of_acquirer`);
+- payload:
+  - `:at` - `float`/`epoch` - the time when the opertaion has ended;
+  - `:acq_id` - `string` - refused acquirer identifier;
+  - `:rel_time` - `float`/`milliseconds` - time spent on the operation;
+  - `:rel_key_cnt` - `integer` - released locks count (write locks and read locks);
+  - `:tch_queue_cnt` - `integer` - the number of queues (write and read lock request queues) from which the acquirer was removed;
+  - `:instrument` - `nil`/`Any` - custom data passed to the `#clear_locks_of_acquirer` method as `:instrument` attribute;
+
+##### `"redis_queued_locks.release_locks_of_host"`
+- <sup>\[[back to the list](#instrumentation-events)\]</sup>
+- an event signalizes about the released locks (and removement from lock queues) of all acquirers of the concrete host;
+- raised from `#clear_locks_of_host` (`#release_locks_of_host`);
+- payload:
+  - `:at` - `float`/`epoch` - the time when the opertaion has ended;
+  - `:hst_id` - `string` - refused host identifier;
+  - `:rel_time` - `float`/`milliseconds` - time spent on the operation;
+  - `:rel_key_cnt` - `integer` - released locks count (write locks and read locks of all acquirers of the host);
+  - `:tch_queue_cnt` - `integer` - the number of queues (write and read lock request queues) from which the requests of the host were removed;
+  - `:instrument` - `nil`/`Any` - custom data passed to the `#clear_locks_of_host` method as `:instrument` attribute;
+
 ##### `"redis_queued_locks.extend_lock_ttl"`
 - <sup>\[[back to the list](#instrumentation-events)\]</sup>
 - an event signalizes about the lock TTL extension (successful or not);
@@ -3929,7 +4147,6 @@ Detalized event semantics and payload structure:
     the global "timeout request" queue and managed by a single global "timeout wathcer" thread). it should prevent any logic and timeout intersections,
     some GVL-related things and problem situations when the global watcher thread is "dead";
   - **strict redlock algorithm support** (support for many `RedisClient` instances that are fully independent (distributed redis instances));
-  - an ability to release all locks and all requests of the concrete acquirer id only or of the concrete host id only (both together: `#clear_locks_of`);
   - detailed lock informotion inside the error object in cases of exceptions (at the moment we have this info inside the error message only that hard to analyze in work);
   - a convenient way to mark any `lock` invocation as "non-instrumentable" / "non-loggable" (as an alternative to `VoidNotifier` and to `VoidLogger`);
   - `README`-section `Issues with other Libs` about issues in other libraries that can broke RQL features:
