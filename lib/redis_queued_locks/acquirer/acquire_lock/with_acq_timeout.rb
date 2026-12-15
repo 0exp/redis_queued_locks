@@ -27,7 +27,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
   #
   # @api private
   # @since 1.0.0
-  # @version 1.24.0
+  # @version 2.1.0
   def with_acq_timeout(
     redis,
     timeout,
@@ -44,7 +44,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
     #   acquirement): the acquirement is completed, not failed;
     if on_timeout != nil
       # @type var on_timeout: Proc
-      return if on_timeout.call == true
+      return nil if on_timeout.call == true
     end
 
     if raise_errors
@@ -58,7 +58,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
         # rubocop:disable Metrics/BlockNesting
         raise(
           RedisQueuedLocks::LockAcquirementTimeoutError,
-          "Failed to acquire the lock \"#{lock_key}\" " \
+          "Failed to acquire the lock #{lock_key.inspect} " \
           "for the given <#{timeout} seconds> timeout. Details: " \
           "<Lock Data> => #{lock_info ? lock_info.inspect : '<no_data>'}; " \
           "<Queue Data> => #{queue_info ? queue_info.inspect : '<no_data>'};"
@@ -67,7 +67,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
       else
         raise(
           RedisQueuedLocks::LockAcquirementTimeoutError,
-          "Failed to acquire the lock \"#{lock_key}\" " \
+          "Failed to acquire the lock #{lock_key.inspect} " \
           "for the given <#{timeout} seconds> timeout."
         )
       end

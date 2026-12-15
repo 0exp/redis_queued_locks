@@ -18,7 +18,7 @@
 #
 # @api private
 # @since 1.23.0
-# @version 1.24.0
+# @version 2.1.0
 # rubocop:disable Metrics/ModuleLength
 # rubocop:disable Metrics/ClassLength
 # rubocop:disable Metrics/BlockNesting
@@ -825,7 +825,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #
     # @api private
     # @since 1.23.0
-    # @version 1.24.0
+    # @version 2.1.0
     def yield_lock_series(
       lock_keys,
       acquirer_id,
@@ -840,7 +840,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
       meta,
       &block
     )
-      return unless block_given?
+      return nil unless block_given?
 
       unless timed
         return lease_handle ? yield(lease_handle) : yield
@@ -848,7 +848,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
 
       yield_with_timeout(
         timed_block_budget(lock_lease ? max_hold_time_during_auto_extend : ttl, ttl_shift),
-        lock_keys.join(', '),
+        join_lock_keys(lock_keys),
         ttl,
         max_hold_time_during_auto_extend,
         lock_keeper,
@@ -997,6 +997,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #
     # @api private
     # @since 1.23.0
+    # @version 2.1.0
     # rubocop:disable Metrics/MethodLength
     def raise_lock_series_error(
       redis,
@@ -1011,25 +1012,25 @@ module RedisQueuedLocks::Acquirer::LockSeries
       detailed_acq_timeout_error
     )
       series_description = "the lock series #{lock_keys.inspect}"
-      series_description += " (blocked by \"#{failed_lock_key}\")" if failed_lock_key
+      series_description += " (blocked by #{failed_lock_key.inspect})" if failed_lock_key
 
       case failure_result
       when :fail_fast_no_try, :fail_fast_after_try
         raise(
           RedisQueuedLocks::LockAlreadyObtainedError,
-          "Lock \"#{failed_lock_key || lock_keys.join(', ')}\" is already obtained."
+          "Lock #{(failed_lock_key || join_lock_keys(lock_keys)).inspect} is already obtained."
         )
       when :conflict_dead_lock
         raise(
           RedisQueuedLocks::ConflictLockObtainError,
-          "Lock Conflict: trying to acquire the lock \"#{failed_lock_key}\" " \
-          "that is already acquired by the current acquirer (acq_id: \"#{acquirer_id}\")."
+          "Lock Conflict: trying to acquire the lock #{failed_lock_key.inspect} " \
+          "that is already acquired by the current acquirer (acq_id: #{acquirer_id.inspect})."
         )
       when :conflict_lock_upgrade
         raise(
           RedisQueuedLocks::ConflictLockObtainError,
-          "Lock Conflict: trying to acquire the write lock \"#{failed_lock_key}\" " \
-          "while the current acquirer holds its read lock (acq_id: \"#{acquirer_id}\"): " \
+          "Lock Conflict: trying to acquire the write lock #{failed_lock_key.inspect} " \
+          "while the current acquirer holds its read lock (acq_id: #{acquirer_id.inspect}): " \
           "read-to-write lock upgrade is not supported " \
           "(conflict strategy: :#{conflict_strategy})."
         )
@@ -1085,6 +1086,22 @@ module RedisQueuedLocks::Acquirer::LockSeries
       "<Readers Data> => #{lock_state[1].inspect}; " \
       "<Queue Data> => #{lock_state[2].inspect}; " \
       "<Read Queue Data> => #{lock_state[3].inspect};"
+    end
+
+    # The lock keys of the series in one string (the description of the series in the errors).
+    #
+    # NOTE: (encodings) lock names with non-ASCII symbols in different encodings (UTF-8 and binary
+    #   bytes) can not be joined (`Encoding::CompatibilityError`): their bytes are joined then;
+    #
+    # @param lock_keys [Array<String>]
+    # @return [String]
+    #
+    # @api private
+    # @since 2.1.0
+    def join_lock_keys(lock_keys)
+      lock_keys.join(', ')
+    rescue Encoding::CompatibilityError
+      lock_keys.map(&:b).join(', ')
     end
   end
 end

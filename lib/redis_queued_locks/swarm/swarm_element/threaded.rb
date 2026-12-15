@@ -327,11 +327,11 @@ class RedisQueuedLocks::Swarm::SwarmElement::Threaded
   # @api private
   # @since 1.17.0
   def swarm_loop__send_command(command)
-    return if idle? || swarmed__dead? || terminating?
+    return nil if idle? || swarmed__dead? || terminating?
     sync.synchronize do
       commands = swarm_element_commands
       results = swarm_element_results
-      next if commands == nil || results == nil
+      next nil if commands == nil || results == nil
       commands.push(command)
       results.pop
     end

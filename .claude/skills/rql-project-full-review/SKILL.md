@@ -87,6 +87,10 @@ Big areas are read in full, not sampled: an audit claim "X holds everywhere" nee
   - `ZREMRANGEBYSCORE` on request queues: per band only (`rql-code-review` §4 C);
   - `.nil?`, `# rubocop:disable all`, missing `# frozen_string_literal: true`
     (`git grep -L "frozen_string_literal: true" -- '*.rb'`);
+  - bare early exits (`else next` and `{ next if ... }` included, comment lines dropped):
+    `git grep -nE '(^|[[:space:];{])(return|next|break)(( (if|unless) .*)|([[:space:]]*#.*))?$' -- lib | grep -vE ':[0-9]+:[[:space:]]*#'`:
+    each in a void method (`@return [void]`) or a block/loop whose value is not used, `nil` results explicit
+    (`logic.md#19`);
   - every `lib/**/*.rb` has its `sig/**/*.rbs` mirror and back (`comm` of both file lists, path-mapped);
   - every `Client` public method: `Acquirer::*` module, RBS, README section, spec (`describe`/`it` grep), `!` variant
     where the rules require one, the lock-family options in all four lock methods (`arguments.md#10`);

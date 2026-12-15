@@ -1,10 +1,20 @@
 ## [Unreleased]
 ### Added
 - **[Claude instructions]** code navigation rule: definitions and usages via the `LSP` tool (the ruby-lsp plugin enabled in `.claude/settings.json`), grep for text;
+- **[Claude instructions]** explicit `nil` results rule: `return nil if ...`/`next nil if ...` where `nil` is the result, a bare `return`/`next`
+  only in void methods and blocks whose value is not used;
 - **[Dev dependencies]** `ruby-lsp`: the language server of the `LSP` tool (code navigation of Claude Code);
 ### Changed
+- `#queue_info`/`#queues_info`: each lock request has the `"hst_id"` field (the host identifier of the acquirer);
 - **[Claude instructions]** `@since`/`@version` of new code after the formal `2.0.0` release: the next minor version (`2.1.0`), never `2.0.0`;
 - **[Claude instructions]** CHANGELOG also lists the changes of `.claude` instructions, CI, specs only and dev dependencies, marked by their area;
+### Fixed
+- the zombie flushing (`#flush_zombies` and the swarm), `#zombie_locks`/`#zombie_acquirers`/`#zombies_info` and `#lock_info`/`#locks_info`
+  could fail on lock queue and readers registry members that are not RQL acquirer ids (manual writes);
+- read lock operations (obtaining, info, `#keys`, release, extension) could fail with `Encoding::CompatibilityError` on a lock name and an acquirer id
+  with non-ASCII bytes in different encodings (a binary lock name with a non-ASCII `uniq_identifier`, a non-ASCII lock name with a binary readers registry member);
+- the lock acquirement errors (`#lock!`, `#lock_series!`, `timed` blocks) became `Encoding::CompatibilityError` on such strings and on lock
+  series names in different encodings (a `timed` series failed before the block); error messages show lock keys and ids with `inspect`;
 
 ## [2.0.0] - 2026-11-09
 ### Changed

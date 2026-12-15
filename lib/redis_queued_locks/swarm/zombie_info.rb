@@ -318,7 +318,7 @@ module RedisQueuedLocks::Swarm::ZombieInfo
     #
     # @api private
     # @since 1.18.0
-    # @version 1.20.0
+    # @version 2.1.0
     def each_zombie_read_lock(rconn, lock_readers_keys, zombie_hosts)
       # NOTE: (pipeline layout) one reply (read lock acquirers) per registry in the batch order
       # @type var read_lock_acquirers: Array[Array[String]]
@@ -330,6 +330,8 @@ module RedisQueuedLocks::Swarm::ZombieInfo
 
       lock_readers_keys.each_with_index do |lock_readers_key, index|
         read_lock_acquirers[index].each do |acquirer_id|
+          # NOTE: (manual writes) a member that is not an acquirer id has no host (`nil`): it is
+          #   never a zombie read lock (both lookup modes);
           host_id = RedisQueuedLocks::Resource.host_identifier_from_acquirer(acquirer_id)
           yield(lock_readers_key, acquirer_id) if zombie_hosts.include?(host_id)
         end

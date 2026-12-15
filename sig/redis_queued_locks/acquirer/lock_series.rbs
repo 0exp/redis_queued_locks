@@ -112,6 +112,7 @@ module RedisQueuedLocks
       ) -> void
 
       private def self.blocking_lock_details: (RC::client redis, String failed_lock_name) -> String
+      private def self.join_lock_keys: (Array[String] lock_keys) -> String
     end
   end
 end

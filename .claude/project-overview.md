@@ -322,8 +322,24 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   `queue_info` (`'read_lock_queue'`/`'read_queue'` when present), `locks`/`locks_info`, `queues`/`queues_info`;
   write lock info in `lock_info`/`locks_info` has `'lock_key'` and `'rw_mode' => 'write'` (computed on formatting,
   not stored), so `'rw_mode'` is a reserved `meta` key (validated in `AcquireLock` and `LockSeries`);
-  every request in `queue_info`/`queues_info` is `{ 'acq_id', 'score', 'rw_mode' => 'write'|'read' }`
-  (`queues_info` derives the mode from the queue key via `Resource.lock_queue_rw_mode`).
+  every request in `queue_info`/`queues_info` is `{ 'acq_id', 'hst_id', 'score', 'rw_mode' => 'write'|'read', 'priority' }`
+  (`queues_info` derives the mode from the queue key via `Resource.lock_queue_rw_mode`; `'hst_id'` is derived from the
+  member, never stored: `Resource.host_identifier_from_acquirer`).
+- Members that are not acquirer ids (manual writes of the lock request queues and readers registries, RQL never writes
+  them): `Resource.host_identifier_from_acquirer` is total (`nil` for a string without the `rql:acq:` prefix or the four `/`
+  separators, never an error or a wrong host): `'hst_id' => nil` in `queue_info`/`queues_info` and in the readers of
+  `lock_info`/`locks_info`, never a member of a zombie host (the swarm keeps such members in both lookup modes), never the
+  host of a `clear_locks_of` acquirer (no read locks are released for it); a member with non-UTF-8 bytes (a binary string from
+  redis-client): "Strings of different encodings" below.
+- Strings of different encodings (`logic.md#18`): lock names are arbitrary (from Redis: UTF-8, or binary with non-UTF-8
+  bytes), acquirer ids are ASCII by default (a custom `uniq_identifier` can give non-ASCII symbols), members of manual writes
+  are any bytes; two strings with non-ASCII bytes in different encodings can not be concatenated. The reader data key of such
+  a pair (a non-ASCII lock name with a binary member, a binary lock name with a non-ASCII acquirer id) is built from the bytes
+  (`Resource.prepare_read_lock_key`): read locks, `lock_info`/`locks_info`, `keys`, `unlock`, `clear_locks` and
+  `extend_lock_ttl(all_read_locks: true)` work with it; error messages show lock keys and ids with `inspect`, the lock keys
+  of a series are joined by `LockSeries.join_lock_keys` (the bytes of incompatible keys: a `timed` series of lock names in
+  different encodings works); log lines with such strings are lost (the visitors swallow the encoding error), never the
+  operation.
 - `lock_series` (both modes): one mode per series, see "Lock series".
 - Own read lock operations (current acquirer via `current_acquirer_id(identity:)`): `unlock_read` /
   `release_read_lock` (`ZREM` + `DEL` reader data, event `explicit_read_lock_release`, result
@@ -522,7 +538,8 @@ block, logger and instrumenter calls) can not swallow them; the library converts
 redis-client sends `UNWATCH` on an interrupted `multi(watch:)` only for `StandardError`s, so every `with` block
 around a `multi(watch:)` (`TryToLock`, `TryToLockSeries`, `ExtendLockTTL` read extensions, `ReleaseLockSeries` write release) rescues
 both internal timeouts and `Timeout::ExitException` (the user's `Timeout.timeout` without an exception class), closes
-the connection (drops the WATCH state, reconnected on the next use) and re-raises.
+the connection (drops the WATCH state, reconnected on the next use) and re-raises. Messages show lock keys and
+acquirer/host ids with `inspect` (strings of different encodings can not be concatenated as is: `logic.md#18`).
 
 ---
 

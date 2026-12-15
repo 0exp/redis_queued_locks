@@ -627,6 +627,51 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
     end
 
+    specify '#lock_series: lock names with non-ASCII symbols in different encodings' do
+      # NOTE: a lock name with non-UTF-8 bytes is a binary string: it can not be concatenated with
+      #   a UTF-8 lock name with non-ASCII symbols (`Encoding::CompatibilityError`): the description
+      #   of the series joins the bytes of the lock keys, the errors show the keys with `inspect`;
+      client = RedisQueuedLocks::Client.new(redis)
+      holder_client = RedisQueuedLocks::Client.new(redis)
+      binary_name = "\xFFbinary".b
+
+      aggregate_failures 'timed series' do
+        expect(
+          client.lock_series('ключ', binary_name, ttl: 5_000, timed: true) { :done }
+        ).to eq(:done)
+        expect do
+          client.lock_series('ключ', binary_name, ttl: 100, timed: true) { sleep(2) }
+        end.to raise_error(RedisQueuedLocks::TimedBlockExceedsLockTtlError) do |error|
+          expect(error.message).to include(
+            '(lock: "rql:lock:\xD0\xBA\xD0\xBB\xD1\x8E\xD1\x87, rql:lock:\xFFbinary", ttl: 100,'
+          )
+        end
+        expect(client.keys).to be_empty
+      end
+
+      holder_client.lock(binary_name, ttl: 10_000)
+      aggregate_failures 'errors of the blocked series' do
+        expect do
+          client.lock_series!('ключ', binary_name, fail_fast: true)
+        end.to raise_error(
+          RedisQueuedLocks::LockAlreadyObtainedError,
+          'Lock "rql:lock:\xFFbinary" is already obtained.'
+        )
+        expect do
+          client.lock_series!(
+            'ключ', binary_name, timeout: 1, retry_count: nil, detailed_acq_timeout_error: true
+          )
+        end.to raise_error(RedisQueuedLocks::LockAcquirementTimeoutError) do |error|
+          expect(error.message).to include(
+            '(blocked by "rql:lock:\xFFbinary") for the given <1 seconds> timeout. Details: '
+          )
+        end
+      end
+
+      holder_client.unlock(binary_name)
+      expect(client.keys).to be_empty
+    end
+
     specify '#lock_series: the failed series leaves no lock requests in the queues' do
       holder_client = RedisQueuedLocks::Client.new(redis)
       client = RedisQueuedLocks::Client.new(redis) do |config|
@@ -2346,6 +2391,24 @@ RSpec.shared_examples 'redis_queued_locks' do
         )
       end
     end
+
+    aggregate_failures 'strings that are not acquirer ids (manual writes): no host, no error' do
+      # NOTE: no prefix, less than four separators after it, a broken encoding
+      [
+        'foo', '', 'ключ', 'aключключ', 'rql:acq:', 'rql:acq:1/2', 'rql:acq:1/2/3',
+        'rql:acq:1/2/3/4', 'rql:hst:1/2/4/id', 'RQL:ACQ:1/2/3/4/id', "rql:acq:\xFF/2/3/4/id",
+        "rql:acq:1/2/3/4/\xFFid"
+      ].each do |not_acquirer_id|
+        expect(RedisQueuedLocks::Resource.host_identifier_from_acquirer(not_acquirer_id)).to eq(nil)
+      end
+    end
+
+    aggregate_failures 'binary strings (redis-client replies with invalid UTF-8 bytes)' do
+      # NOTE: the host is derived by bytes (the same encoding as the acquirer id)
+      expect(
+        RedisQueuedLocks::Resource.host_identifier_from_acquirer("rql:acq:1/2/3/4/\xFFid".b)
+      ).to eq("rql:hst:1/2/4/\xFFid".b)
+    end
   end
 
   specify 'lock key of the lock request queue (the debug method of Resource)' do
@@ -3109,34 +3172,19 @@ RSpec.shared_examples 'redis_queued_locks' do
     queue_info2 = client.queue_info('kek.dead.lock2')
     expect(queue_info2['queue'].size).to eq(7)
 
+    # NOTE: requests of the killed threads: each request has the host of its acquirer
+    dead_request = {
+      'acq_id' => be_a(String), 'hst_id' => start_with('rql:hst:'), 'score' => be_a(Float),
+      'rw_mode' => 'write', 'priority' => 0
+    }
     expect(client.queue_info('kek.dead.lock1')).to match({
       'lock_queue' => 'rql:lock_queue:kek.dead.lock1',
-      'queue' => contain_exactly(
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 }
-      )
+      'queue' => contain_exactly(*Array.new(11, dead_request))
     })
 
     expect(client.queue_info('kek.dead.lock2')).to match({
       'lock_queue' => 'rql:lock_queue:kek.dead.lock2',
-      'queue' => contain_exactly(
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 },
-        { 'acq_id' => be_a(String), 'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 0 }
-      )
+      'queue' => contain_exactly(*Array.new(7, dead_request))
     })
 
     # drop short living requests
@@ -4132,6 +4180,10 @@ RSpec.shared_examples 'redis_queued_locks' do
       expect(detailed_timeout_error.message).not_to include('<Lock Data> => <no_data>')
       expect(detailed_timeout_error.message).to include('<Queue Data>')
       expect(detailed_timeout_error.message).not_to include('<Queue Data> => <no_data>')
+      # NOTE: the lock requests of the queue data have the hosts of their acquirers
+      expect(detailed_timeout_error.message[/<Queue Data> => (.*)/, 1]).to include(
+        '"hst_id" => "rql:hst:'
+      )
     end
 
     waiter.join
@@ -4538,23 +4590,33 @@ RSpec.shared_examples 'redis_queued_locks' do
     expect(client.locked?(lock_name)).to eq(true)
     expect(client.queued?(lock_name)).to eq(false)
 
-    # NOTE: two new requests
-    thread_a = Thread.new { client.lock(lock_name, ttl: 10_000, timeout: nil, retry_count: nil) }
-    thread_b = Thread.new { client.lock(lock_name, ttl: 10_000, timeout: nil, retry_count: nil) }
+    # NOTE: two new requests (each thread is a separate acquirer of its own host)
+    requesters = Thread::Queue.new
+    thread_a = Thread.new do
+      requesters << [client.current_acquirer_id, client.current_host_id]
+      client.lock(lock_name, ttl: 10_000, timeout: nil, retry_count: nil)
+    end
+    thread_b = Thread.new do
+      requesters << [client.current_acquirer_id, client.current_host_id]
+      client.lock(lock_name, ttl: 10_000, timeout: nil, retry_count: nil)
+    end
     sleep(1)
 
+    # NOTE: the host of each lock request is the host of its acquirer (the requester thread)
+    requests = Array.new(2) { requesters.pop }.map do |acquirer_id, host_id|
+      {
+        'acq_id' => acquirer_id, 'hst_id' => host_id, 'score' => be_a(Numeric),
+        'rw_mode' => 'write', 'priority' => 0
+      }
+    end
     expect(client.queued?(lock_name)).to eq(true)
     expect(client.queue_info(lock_name)).to match({
       'lock_queue' => "rql:lock_queue:#{lock_name}",
-      'queue' => match_array([
-        match({
-          'acq_id' => be_a(String), 'score' => be_a(Numeric), 'rw_mode' => 'write', 'priority' => 0
-        }),
-        match({
-          'acq_id' => be_a(String), 'score' => be_a(Numeric), 'rw_mode' => 'write', 'priority' => 0
-        })
-      ])
+      'queue' => match_array(requests)
     })
+    expect(client.queues_info).to contain_exactly(
+      match({ queue: "rql:lock_queue:#{lock_name}", requests: match_array(requests) })
+    )
 
     thread_a.join
     thread_b.join
@@ -4969,14 +5031,14 @@ RSpec.shared_examples 'redis_queued_locks' do
     )
     expect(queue_info_a.map { |val| val[:requests].map(&:keys) }).to contain_exactly(
       contain_exactly(
-        contain_exactly(*%w[acq_id score rw_mode priority]),
-        contain_exactly(*%w[acq_id score rw_mode priority]),
-        contain_exactly(*%w[acq_id score rw_mode priority])
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority]),
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority]),
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority])
       ),
       contain_exactly(
-        contain_exactly(*%w[acq_id score rw_mode priority]),
-        contain_exactly(*%w[acq_id score rw_mode priority]),
-        contain_exactly(*%w[acq_id score rw_mode priority])
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority]),
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority]),
+        contain_exactly(*%w[acq_id hst_id score rw_mode priority])
       )
     )
 
@@ -5555,12 +5617,12 @@ RSpec.shared_examples 'redis_queued_locks' do
             'lock_queue' => 'rql:lock_queue:prio.clear',
             'queue' => [
               {
-                'acq_id' => 'rql:acq:1/2/3/4/alive_high', 'score' => be_a(Float),
-                'rw_mode' => 'write', 'priority' => 100
+                'acq_id' => 'rql:acq:1/2/3/4/alive_high', 'hst_id' => 'rql:hst:1/2/4/alive_high',
+                'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => 100
               },
               {
-                'acq_id' => 'rql:acq:1/2/3/4/alive_low', 'score' => be_a(Float),
-                'rw_mode' => 'write', 'priority' => -100
+                'acq_id' => 'rql:acq:1/2/3/4/alive_low', 'hst_id' => 'rql:hst:1/2/4/alive_low',
+                'score' => be_a(Float), 'rw_mode' => 'write', 'priority' => -100
               }
             ]
           })
@@ -5705,8 +5767,13 @@ RSpec.shared_examples 'redis_queued_locks' do
       #   dead (like before priorities: it is dropped when it blocks a lock request and by
       #   `#clear_dead_requests`), a request at `+inf` is behind all requests (never dead);
       obtained = match({ ok: true, result: hash_including(process: :lock_obtaining) })
-      request = lambda do |acq_id, score, rw_mode, priority|
-        { 'acq_id' => acq_id, 'score' => score, 'rw_mode' => rw_mode, 'priority' => priority }
+      # NOTE: the request of the manually written acquirer `rql:acq:1/2/3/4/<name>` (its host is
+      #   `rql:hst:1/2/4/<name>`)
+      request = lambda do |name, score, rw_mode, priority|
+        {
+          'acq_id' => "rql:acq:1/2/3/4/#{name}", 'hst_id' => "rql:hst:1/2/4/#{name}",
+          'score' => score, 'rw_mode' => rw_mode, 'priority' => priority
+        }
       end
 
       aggregate_failures 'the priority of the infinite positions' do
@@ -5725,23 +5792,23 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(prio_client.queue_info('prio.inf')).to match({
           'lock_queue' => 'rql:lock_queue:prio.inf',
           'queue' => [
-            request.call('rql:acq:1/2/3/4/first', -Float::INFINITY, 'write', 100),
-            request.call('rql:acq:1/2/3/4/last', Float::INFINITY, 'write', -100)
+            request.call('first', -Float::INFINITY, 'write', 100),
+            request.call('last', Float::INFINITY, 'write', -100)
           ],
           'read_lock_queue' => 'rql:lock_read_queue:prio.inf',
-          'read_queue' => [request.call('rql:acq:1/2/3/4/reader', -Float::INFINITY, 'read', 100)]
+          'read_queue' => [request.call('reader', -Float::INFINITY, 'read', 100)]
         })
         expect(prio_client.queues_info).to contain_exactly(
           {
             queue: 'rql:lock_queue:prio.inf',
             requests: [
-              request.call('rql:acq:1/2/3/4/first', -Float::INFINITY, 'write', 100),
-              request.call('rql:acq:1/2/3/4/last', Float::INFINITY, 'write', -100)
+              request.call('first', -Float::INFINITY, 'write', 100),
+              request.call('last', Float::INFINITY, 'write', -100)
             ]
           },
           {
             queue: 'rql:lock_read_queue:prio.inf',
-            requests: [request.call('rql:acq:1/2/3/4/reader', -Float::INFINITY, 'read', 100)]
+            requests: [request.call('reader', -Float::INFINITY, 'read', 100)]
           }
         )
       end
@@ -5814,11 +5881,12 @@ RSpec.shared_examples 'redis_queued_locks' do
         # NOTE: the default priority keeps the position equal to the enqueue time (the positions of
         #   older RQL versions), the priority band shifts it down by 2**32 seconds per priority
         expect(info['queue']).to match([{
-          'acq_id' => be_a(String), 'score' => be_within(5).of(Time.now.to_f),
-          'rw_mode' => 'write', 'priority' => 0
+          'acq_id' => be_a(String), 'hst_id' => start_with('rql:hst:'),
+          'score' => be_within(5).of(Time.now.to_f), 'rw_mode' => 'write', 'priority' => 0
         }])
         expect(info['read_queue']).to match([{
-          'acq_id' => be_a(String), 'score' => be_within(5).of(Time.now.to_f - (100 * (2**32))),
+          'acq_id' => be_a(String), 'hst_id' => start_with('rql:hst:'),
+          'score' => be_within(5).of(Time.now.to_f - (100 * (2**32))),
           'rw_mode' => 'read', 'priority' => 100
         }])
         expect(prio_client.queues_info).to contain_exactly(
@@ -6632,11 +6700,17 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
       reader = Thread.new { client.lock('rw.info', rw_mode: :read, ttl: 10_000) }
       reader.join
+      # NOTE: the waiting acquirers keep their acquirer and host ids (each thread is a separate
+      #   acquirer of its own host)
       writer = Thread.new do
+        ids = [client.current_acquirer_id, client.current_host_id]
+        Thread.current.thread_variable_set(:ids, ids)
         client.lock('rw.info', rw_mode: :write, ttl: 10_000, timeout: 10) { :written }
       end
       sleep(0.2) # NOTE: give a timespot to the writer to take its place in the lock queue
       late_reader = Thread.new do
+        ids = [client.current_acquirer_id, client.current_host_id]
+        Thread.current.thread_variable_set(:ids, ids)
         client.lock('rw.info', rw_mode: :read, ttl: 10_000, timeout: 10) { :read }
       end
       sleep(0.2) # NOTE: give a timespot to the reader to take its place in the read lock queue
@@ -6677,20 +6751,22 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
 
       aggregate_failures 'queue info' do
+        writer_acq_id, writer_hst_id = writer.thread_variable_get(:ids)
+        late_reader_acq_id, late_reader_hst_id = late_reader.thread_variable_get(:ids)
         expect(client.queued?('rw.info')).to eq(true)
         expect(client.queue_info('rw.info')).to match({
           'lock_queue' => 'rql:lock_queue:rw.info',
           'queue' => contain_exactly(
             {
-              'acq_id' => be_a(String), 'score' => be_a(Numeric), 'rw_mode' => 'write',
-              'priority' => 0
+              'acq_id' => writer_acq_id, 'hst_id' => writer_hst_id, 'score' => be_a(Numeric),
+              'rw_mode' => 'write', 'priority' => 0
             }
           ),
           'read_lock_queue' => 'rql:lock_read_queue:rw.info',
           'read_queue' => contain_exactly(
             {
-              'acq_id' => be_a(String), 'score' => be_a(Numeric), 'rw_mode' => 'read',
-              'priority' => 0
+              'acq_id' => late_reader_acq_id, 'hst_id' => late_reader_hst_id,
+              'score' => be_a(Numeric), 'rw_mode' => 'read', 'priority' => 0
             }
           )
         })
@@ -6702,11 +6778,15 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.queues_info).to include(
           match({
             queue: 'rql:lock_queue:rw.info',
-            requests: contain_exactly(match(hash_including('rw_mode' => 'write')))
+            requests: contain_exactly(
+              match(hash_including('hst_id' => writer_hst_id, 'rw_mode' => 'write'))
+            )
           }),
           match({
             queue: 'rql:lock_read_queue:rw.info',
-            requests: contain_exactly(match(hash_including('rw_mode' => 'read')))
+            requests: contain_exactly(
+              match(hash_including('hst_id' => late_reader_hst_id, 'rw_mode' => 'read'))
+            )
           })
         )
       end
@@ -6788,20 +6868,21 @@ RSpec.shared_examples 'redis_queued_locks' do
       client.reindex_locks if client.config['lock_index_enabled']
 
       aggregate_failures 'the queue of write lock requests does not exist' do
+        # NOTE: the host of the request is derived from the acquirer id
+        reader_request = {
+          'acq_id' => reader, 'hst_id' => 'rql:hst:1/2/4/reader', 'score' => be_a(Numeric),
+          'rw_mode' => 'read', 'priority' => 0
+        }
         expect(client.queue_info('rw.read.queue')).to match({
           'lock_queue' => 'rql:lock_queue:rw.read.queue',
           'queue' => [],
           'read_lock_queue' => 'rql:lock_read_queue:rw.read.queue',
-          'read_queue' => contain_exactly(
-            { 'acq_id' => reader, 'score' => be_a(Numeric), 'rw_mode' => 'read', 'priority' => 0 }
-          )
+          'read_queue' => contain_exactly(reader_request)
         })
         expect(client.queues_info).to contain_exactly(
           match({
             queue: 'rql:lock_read_queue:rw.read.queue',
-            requests: contain_exactly(
-              { 'acq_id' => reader, 'score' => be_a(Numeric), 'rw_mode' => 'read', 'priority' => 0 }
-            )
+            requests: contain_exactly(reader_request)
           })
         )
       end
@@ -6811,6 +6892,228 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.queue_info('rw.read.queue')).to eq(nil)
         expect(client.queues_info).to eq(Set.new)
       end
+    end
+
+    specify 'members that are not acquirer ids (manual writes): info and clear_locks_of' do
+      # NOTE: lock request queues and readers registries are written by RQL with acquirer ids, a
+      #   manual write can put any string there: such a member has no host (`'hst_id' => nil`,
+      #   never an error), a member of the acquirer id format gets the host derived from it;
+      client = RedisQueuedLocks::Client.new(redis)
+      hosts = {
+        'foo' => nil,
+        'ключ' => nil,
+        'rql:acq:1/2/3' => nil,
+        'rql:hst:1/2/4/id' => nil,
+        'rql:acq:1/2/3/4/ключ' => 'rql:hst:1/2/4/ключ'
+      }
+      now = Time.now.to_f
+      reader_expiry = RedisQueuedLocks::Resource.redis_time_ms(redis.call('TIME')) + 60_000
+      redis.call('ZADD', 'rql:lock_queue:rw.foreign', *hosts.keys.flat_map { |m| [now, m] })
+      redis.call('ZADD', 'rql:lock_read_queue:rw.foreign', *hosts.keys.flat_map { |m| [now, m] })
+      redis.call(
+        'ZADD', 'rql:lock_readers:rw.foreign', *hosts.keys.flat_map { |m| [reader_expiry, m] }
+      )
+      # NOTE: the keys are written directly (not by RQL acquirers): the keyspace SCAN finds them,
+      #   the lock index gets them by `#reindex_locks` (the lock index is the only lookup then);
+      client.reindex_locks if client.config['lock_index_enabled']
+      requests = lambda do |rw_mode|
+        hosts.map do |member, host|
+          {
+            'acq_id' => member, 'hst_id' => host, 'score' => be_a(Float),
+            'rw_mode' => rw_mode, 'priority' => 0
+          }
+        end
+      end
+      lock_info = {
+        'lock_key' => 'rql:lock:rw.foreign',
+        'rw_mode' => 'read',
+        'rem_ttl' => be_a(Integer),
+        'readers' => contain_exactly(
+          *hosts.map do |member, host|
+            { 'acq_id' => member, 'hst_id' => host, 'rem_ttl' => be_a(Integer) }
+          end
+        )
+      }
+
+      aggregate_failures 'queue info' do
+        expect(client.queue_info('rw.foreign')).to match({
+          'lock_queue' => 'rql:lock_queue:rw.foreign',
+          'queue' => contain_exactly(*requests.call('write')),
+          'read_lock_queue' => 'rql:lock_read_queue:rw.foreign',
+          'read_queue' => contain_exactly(*requests.call('read'))
+        })
+        expect(client.queues_info).to contain_exactly(
+          {
+            queue: 'rql:lock_queue:rw.foreign',
+            requests: contain_exactly(*requests.call('write'))
+          },
+          {
+            queue: 'rql:lock_read_queue:rw.foreign',
+            requests: contain_exactly(*requests.call('read'))
+          }
+        )
+      end
+
+      aggregate_failures 'lock info (readers)' do
+        expect(client.lock_info('rw.foreign')).to match(lock_info)
+        expect(client.locks_info).to contain_exactly(
+          { lock: 'rql:lock:rw.foreign', status: :alive, info: match(lock_info) }
+        )
+      end
+
+      aggregate_failures 'clear_locks_of: such an acquirer never belongs to the passed host' do
+        # NOTE: no read lock of it is released, its lock requests are dropped (by the member)
+        %w[foo ключ].each do |acquirer_id|
+          expect(client.clear_locks_of(host_id: 'rql:hst:', acquirer_id:)).to match({
+            ok: true, result: match({ rel_key_cnt: 0, tch_queue_cnt: 2, rel_time: be_a(Numeric) })
+          })
+        end
+        expect(redis.call('ZRANGE', 'rql:lock_readers:rw.foreign', '0', '-1')).to match_array(
+          hosts.keys
+        )
+        expect(redis.call('ZRANGE', 'rql:lock_queue:rw.foreign', '0', '-1')).to match_array(
+          hosts.keys - %w[foo ключ]
+        )
+      end
+    end
+
+    specify 'binary readers registry members (manual writes) of a lock with a non-ASCII name' do
+      # NOTE: a member with non-UTF-8 bytes comes from redis-client as a binary string: the key of
+      #   its read lock data is built from the bytes (the interpolation with a non-ASCII lock name
+      #   fails with `Encoding::CompatibilityError`), the read lock operations work with it;
+      client = RedisQueuedLocks::Client.new(redis)
+      lock_name = 'rw.binary.ключ'
+      member = "\xFFreader".b
+      readers_key = 'rql:lock_readers:rw.binary.ключ'
+      read_lock_key = "rql:lock_reader:rw.binary.ключ:\xFFreader".b
+      write_read_lock = lambda do
+        reader_expiry = RedisQueuedLocks::Resource.redis_time_ms(redis.call('TIME')) + 60_000
+        redis.call('ZADD', readers_key, reader_expiry, member)
+        redis.call('PEXPIRE', readers_key, 60_000)
+        redis.call('HSET', read_lock_key, 'ts', Time.now.to_f, 'ini_ttl', 60_000)
+        redis.call('PEXPIRE', read_lock_key, 60_000)
+        # NOTE: the keys are written directly (not by RQL acquirers): the keyspace SCAN finds them,
+        #   the lock index gets them by `#reindex_locks` (the lock index is the only lookup then);
+        client.reindex_locks if client.config['lock_index_enabled']
+      end
+      write_read_lock.call
+      lock_info = {
+        'lock_key' => 'rql:lock:rw.binary.ключ',
+        'rw_mode' => 'read',
+        'rem_ttl' => be_a(Integer),
+        'readers' => [
+          {
+            'acq_id' => member, 'hst_id' => nil, 'ts' => be_a(Float), 'ini_ttl' => 60_000,
+            'rem_ttl' => be_a(Integer)
+          }
+        ]
+      }
+
+      aggregate_failures 'lock info and keys' do
+        expect(client.lock_info(lock_name)).to match(lock_info)
+        expect(client.locks_info).to contain_exactly(
+          { lock: 'rql:lock:rw.binary.ключ', status: :alive, info: match(lock_info) }
+        )
+        expect(client.keys).to contain_exactly(readers_key, read_lock_key)
+      end
+
+      aggregate_failures 'extend_lock_ttl of all read locks' do
+        expect(
+          client.extend_lock_ttl(lock_name, 10_000, rw_mode: :read, all_read_locks: true)
+        ).to match({ ok: true, result: { extended_locks_count: 1 } })
+        expect(redis.call('PTTL', read_lock_key)).to be > 60_000
+      end
+
+      aggregate_failures 'unlock: the read lock is released with its data' do
+        expect(client.unlock(lock_name)).to match({ ok: true, result: be_a(Hash) })
+        expect(redis.call('EXISTS', readers_key, read_lock_key)).to eq(0)
+      end
+
+      aggregate_failures 'clear_locks: the read lock is released with its data' do
+        write_read_lock.call
+        expect(client.clear_locks).to match({ ok: true, result: be_a(Hash) })
+        expect(redis.call('EXISTS', readers_key, read_lock_key)).to eq(0)
+        expect(client.keys).to be_empty
+      end
+    end
+
+    specify 'a binary lock name with a non-ASCII acquirer identity: read locks and errors' do
+      # NOTE: a custom identity with non-ASCII symbols gives UTF-8 acquirer ids, a lock name with
+      #   non-UTF-8 bytes is a binary string: they can not be concatenated (`Encoding::
+      #   CompatibilityError`): the read lock data key is built from their bytes, the errors show
+      #   the lock key and the ids with `inspect`;
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['uniq_identifier'] = -> { 'сервис' }
+      end
+      lock_name = "\xFFbinary".b
+      lock_key = "rql:lock:\xFFbinary".b
+      acquirer_id = client.current_acquirer_id
+      host_id = client.current_host_id
+      expect(acquirer_id).to end_with('/сервис')
+      # NOTE: the bytes of the binary lock key are escaped in the errors
+      expect(lock_key.inspect).to eq('"rql:lock:\xFFbinary"')
+
+      aggregate_failures 'read lock' do
+        lock_info = client.lock(lock_name, rw_mode: :read, ttl: 5_000) do
+          client.lock_info(lock_name)
+        end
+        expect(lock_info).to match({
+          'lock_key' => lock_key,
+          'rw_mode' => 'read',
+          'rem_ttl' => be_a(Integer),
+          'readers' => [
+            {
+              'acq_id' => acquirer_id, 'hst_id' => host_id, 'ts' => be_a(Float),
+              'ini_ttl' => 5_000, 'rem_ttl' => be_a(Integer)
+            }
+          ]
+        })
+        expect(client.keys).to be_empty
+      end
+
+      aggregate_failures 'errors' do
+        expect do
+          client.lock!(lock_name, conflict_strategy: :dead_locking) do
+            client.lock!(lock_name, conflict_strategy: :dead_locking) { nil }
+          end
+        end.to raise_error(
+          RedisQueuedLocks::ConflictLockObtainError,
+          "Lock Conflict: trying to acquire the lock #{lock_key.inspect} that is already " \
+          "acquired by the current acquirer (acq_id: #{acquirer_id.inspect})."
+        )
+        expect do
+          client.lock!(lock_name, rw_mode: :read, conflict_strategy: :work_through) do
+            client.lock!(lock_name, conflict_strategy: :work_through) { nil }
+          end
+        end.to raise_error(
+          RedisQueuedLocks::ConflictLockObtainError,
+          "Lock Conflict: trying to acquire the write lock #{lock_key.inspect} while the " \
+          "current acquirer holds its read lock (acq_id: #{acquirer_id.inspect}): " \
+          "read-to-write lock upgrade is not supported (conflict strategy: :work_through)."
+        )
+        expect do
+          client.lock!(lock_name, ttl: 100, timed: true) { sleep(2) }
+        end.to raise_error(
+          RedisQueuedLocks::TimedBlockExceedsLockTtlError,
+          "Passed <timed> block of code exceeded the lock TTL (lock: #{lock_key.inspect}, " \
+          "ttl: 100, meta: <no-meta>, acq_id: #{acquirer_id.inspect}, hst_id: #{host_id.inspect})"
+        )
+        # NOTE: the lock is held by another acquirer (a thread) of the same identity: its lock
+        #   data with the non-ASCII acquirer id is shown in the details of the timeout error;
+        holder = Thread.new { client.lock(lock_name, ttl: 10_000) }.join
+        expect(holder.value).to match({ ok: true, result: be_a(Hash) })
+        expect do
+          client.lock!(lock_name, timeout: 1, retry_count: nil, detailed_acq_timeout_error: true)
+        end.to raise_error(RedisQueuedLocks::LockAcquirementTimeoutError) do |error|
+          expect(error.message).to start_with(
+            "Failed to acquire the lock #{lock_key.inspect} for the given <1 seconds> timeout. " \
+            "Details: <Lock Data> => "
+          )
+        end
+      end
+
+      client.unlock(lock_name)
+      expect(client.keys).to be_empty
     end
 
     specify 'zombie read locks' do
@@ -6874,18 +7177,29 @@ RSpec.shared_examples 'redis_queued_locks' do
       # NOTE: an acquirer of the zombie host that holds no locks (requests only)
       zombie_requester = client.current_acquirer_id(fiber_id: 123_456_789)
       live_acquirer = 'rql:acq:1/2/3/4/live'
+      # NOTE: members that are not acquirer ids (manual writes) have no host: never zombies
+      not_acquirer_ids = ['foo', 'ключ', 'rql:acq:1/2/3']
+      foreign_members = -> (score) { not_acquirer_ids.flat_map { |member| [score, member] } }
 
       # NOTE: zombie and live requests in the queues of another lock (both modes)
       now = Time.now.to_f
       redis.call(
         'ZADD', 'rql:lock_queue:rw.zombie.queue',
-        now, zombie_writers[0], now, zombie_writers[1], now, zombie_requester, now, live_acquirer
+        now, zombie_writers[0], now, zombie_writers[1], now, zombie_requester, now, live_acquirer,
+        *foreign_members.call(now)
       )
       redis.call(
         'ZADD', 'rql:lock_read_queue:rw.zombie.queue',
-        now, zombie_writers[1], now, zombie_reader, now, zombie_requester, now, live_acquirer
+        now, zombie_writers[1], now, zombie_reader, now, zombie_requester, now, live_acquirer,
+        *foreign_members.call(now)
       )
-      # NOTE: the queues are written directly (not by RQL acquirers, like keys of older RQL
+      # NOTE: a readers registry with a zombie read lock and live members of manual writes
+      reader_expiry = RedisQueuedLocks::Resource.redis_time_ms(redis.call('TIME')) + 500_000
+      redis.call(
+        'ZADD', 'rql:lock_readers:rw.zombie.foreign',
+        reader_expiry, zombie_reader, *foreign_members.call(reader_expiry)
+      )
+      # NOTE: the keys are written directly (not by RQL acquirers, like keys of older RQL
       #   versions): the keyspace SCAN finds them, the lock index gets them by `#reindex_locks`
       #   (the swarm finds locks and queues via the lock index only then);
       client.reindex_locks if client.config['lock_index_enabled']
@@ -6895,6 +7209,12 @@ RSpec.shared_examples 'redis_queued_locks' do
 
       # NOTE: zombie acquirers of the zombie info are the acquirers of zombie locks
       expect(client.zombie_acquirers).to contain_exactly(*zombie_writers, zombie_reader)
+      expect(client.zombie_locks).to include('rql:lock_readers:rw.zombie.foreign')
+      expect(client.zombies_info).to match({
+        zombie_hosts: include(client.current_host_id),
+        zombie_acquirers: contain_exactly(*zombie_writers, zombie_reader),
+        zombie_locks: include('rql:lock_readers:rw.zombie.foreign')
+      })
       expect(client.flush_zombies).to match({
         ok: true,
         deleted_zombie_hosts: include(client.current_host_id),
@@ -6903,26 +7223,34 @@ RSpec.shared_examples 'redis_queued_locks' do
         deleted_zombie_locks: include(
           'rql:lock:rw.zombie.write.0',
           'rql:lock:rw.zombie.write.1',
-          'rql:lock_readers:rw.zombie.read'
+          'rql:lock_readers:rw.zombie.read',
+          'rql:lock_readers:rw.zombie.foreign'
         )
       })
-      # NOTE: only the requests of zombie acquirers (of zombie hosts) are dropped
+      # NOTE: only the requests of zombie acquirers (of zombie hosts) are dropped (the members of
+      #   manual writes stay: no host)
+      request = lambda do |acquirer_id, host_id, rw_mode|
+        {
+          'acq_id' => acquirer_id, 'hst_id' => host_id, 'score' => be_a(Numeric),
+          'rw_mode' => rw_mode, 'priority' => 0
+        }
+      end
       expect(client.queue_info('rw.zombie.queue')).to match({
         'lock_queue' => 'rql:lock_queue:rw.zombie.queue',
         'queue' => contain_exactly(
-          {
-            'acq_id' => live_acquirer, 'score' => be_a(Numeric), 'rw_mode' => 'write',
-            'priority' => 0
-          }
+          request.call(live_acquirer, 'rql:hst:1/2/4/live', 'write'),
+          *not_acquirer_ids.map { |member| request.call(member, nil, 'write') }
         ),
         'read_lock_queue' => 'rql:lock_read_queue:rw.zombie.queue',
         'read_queue' => contain_exactly(
-          {
-            'acq_id' => live_acquirer, 'score' => be_a(Numeric), 'rw_mode' => 'read',
-            'priority' => 0
-          }
+          request.call(live_acquirer, 'rql:hst:1/2/4/live', 'read'),
+          *not_acquirer_ids.map { |member| request.call(member, nil, 'read') }
         )
       })
+      # NOTE: the zombie read lock is dropped from the registry, the members of manual writes stay
+      expect(redis.call('ZRANGE', 'rql:lock_readers:rw.zombie.foreign', '0', '-1')).to(
+        match_array(not_acquirer_ids)
+      )
       expect(client.zombie_locks).to eq(Set.new)
 
       client.clear_locks

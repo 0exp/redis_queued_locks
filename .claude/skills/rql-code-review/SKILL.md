@@ -91,8 +91,8 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
   - the band liveness rule (a request is dead when its score is `<= Resource.lock_priority_band_dead_score(dead_score,
     band)`): `TryToLock#dead_request_priority` / `pipeline_dead_requests_removal` and `ClearDeadRequests.drop_dead_requests` /
     `drop_dead_requests_by_priority`;
-  - the `'priority'` field of a request (`Resource.lock_request_priority`) in `QueueInfo.queue_info` and
-    `Queues.extract_queues_info`;
+  - the `'priority'` (`Resource.lock_request_priority`) and `'hst_id'` (`Resource.host_identifier_from_acquirer`) fields
+    of a request in `QueueInfo.queue_info` and `Queues.extract_queues_info`;
   - lock-family options in `Client#lock`, `#lock!`, `#lock_series`, `#lock_series!` and the keyword lists of
     `AcquireLock.acquire_lock` and `LockSeries.lock_series`.
 - Next version for `@since`/`@version`: the version the unreleased work already uses (`git diff <base> -- lib |
@@ -354,8 +354,10 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   `lock_state`), Lua as a frozen `<<~LUA_SCRIPT.strip.tr("\n", '').freeze` constant (`acquirer.md#5`, `#6`).
 - Normalization with `Float(...)`/`Integer(...)` inside `tap do |lock_data|`, optional fields guarded with
   `if lock_data['x']` (`acquirer.md#11`).
-- Idioms: `x == nil`/`x != nil` or truthiness (not `.nil?`); `raise(Klass, "message")` with `\` continuations;
-  subject-less `case` with `start_with?` instead of regexps on hot paths; shorthand `key:` forwarding;
+- Idioms: `x == nil`/`x != nil` or truthiness (not `.nil?`); `raise(Klass, "message")` with `\` continuations, string
+  values (lock keys, ids) via `inspect`, never in hand-written quotes (`logic.md#18`); explicit `nil` results:
+  `return nil if ...`/`next nil if ...`, a bare `return`/`next` only in void methods and blocks whose value is not used
+  (`logic.md#19`); subject-less `case` with `start_with?` instead of regexps on hot paths; shorthand `key:` forwarding;
   `clock_gettime` (µs) for durations reported as `((finish - start) / 1_000.0).ceil(2)` ms, `Time.now.to_f` only for
   `at:`/`ts`; names `rconn`, `transact`, `pipeline`, `*_key`, `*_queue`, `acquirer_id`/`host_id` (`acq_id`/`hst_id`
   in data, logs and payloads), private `fully_*`, `scan_*`/`index_*` lookups, `swarmed__*` predicates.

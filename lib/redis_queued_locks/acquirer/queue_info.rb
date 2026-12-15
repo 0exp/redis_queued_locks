@@ -11,19 +11,22 @@ module RedisQueuedLocks::Acquirer::QueueInfo
     #
     # @param redis_client [RedisClient]
     # @param lock_name [String]
-    # @return [Hash<String,String|Array<Hash<String,String|Numeric>>,NilClass]
+    # @return [Hash<String,String|Array<Hash<String,String|Numeric|NilClass>>,NilClass]
     #   - `nil` is returned when lock queues (write and read) do not exist;
     #   - result format: {
     #     "lock_queue" => "rql:lock_queue:your_lock_name", # lock queue key in redis,
     #     "queue" => [
     #       {
     #         "acq_id" => "rql:acq:123/456/789/987/id",
+    #         "hst_id" => "rql:hst:123/456/987/id",
     #         "score" => 123.456,
     #         "rw_mode" => "write",
     #         "priority" => 0
     #       },
     #       ...
-    #     ] # ordered set (by score) with information about an acquirer, their position in queue
+    #     ] # ordered set (by score) with information about an acquirer, its host (derived from
+    #       # the acquirer id: `nil` for a member that is not an acquirer id, see
+    #       # `RedisQueuedLocks::Resource.host_identifier_from_acquirer`), their position in queue
     #       # (the enqueue time shifted by the priority band: see
     #       # `RedisQueuedLocks::Resource::LOCK_PRIORITY_BAND`), the requested lock mode and
     #       # the lock request priority (decoded from the position)
@@ -32,6 +35,7 @@ module RedisQueuedLocks::Acquirer::QueueInfo
     #     "read_queue" => [
     #       {
     #         "acq_id" => "rql:acq:123/456/789/987/id",
+    #         "hst_id" => "rql:hst:123/456/987/id",
     #         "score" => 123.456,
     #         "rw_mode" => "read",
     #         "priority" => 0
@@ -42,7 +46,7 @@ module RedisQueuedLocks::Acquirer::QueueInfo
     #
     # @api private
     # @since 1.0.0
-    # @version 1.22.0
+    # @version 2.1.0
     # rubocop:disable Metrics/MethodLength
     def queue_info(redis_client, lock_name)
       lock_key_queue = RedisQueuedLocks::Resource.prepare_lock_queue(lock_name)
@@ -68,6 +72,7 @@ module RedisQueuedLocks::Acquirer::QueueInfo
           'queue' => zrange_cmd_res.map do |val|
             {
               'acq_id' => val[0],
+              'hst_id' => RedisQueuedLocks::Resource.host_identifier_from_acquirer(val[0]),
               'score' => val[1],
               'rw_mode' => 'write',
               'priority' => RedisQueuedLocks::Resource.lock_request_priority(val[1])
@@ -80,6 +85,7 @@ module RedisQueuedLocks::Acquirer::QueueInfo
           queue_info['read_queue'] = read_zrange_cmd_res.map do |val|
             {
               'acq_id' => val[0],
+              'hst_id' => RedisQueuedLocks::Resource.host_identifier_from_acquirer(val[0]),
               'score' => val[1],
               'rw_mode' => 'read',
               'priority' => RedisQueuedLocks::Resource.lock_request_priority(val[1])

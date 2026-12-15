@@ -206,7 +206,7 @@ module RedisQueuedLocks::Acquirer::Locks
           live_read_locks = lock_keys_batch.each_with_index.map do |_lock_key, index|
             replies_at = 1 + (index * LOCK_STATE_REPLIES)
             # NOTE: `nil` when the write lock is alive (the key exists)
-            next unless batch_state[replies_at].empty? || batch_state[replies_at + 1] == -2
+            next nil unless batch_state[replies_at].empty? || batch_state[replies_at + 1] == -2
 
             # @type var read_locks: Array[[String, Float]]
             read_locks = batch_state[replies_at + 2]
@@ -298,7 +298,7 @@ module RedisQueuedLocks::Acquirer::Locks
     #
     # @api private
     # @since 1.18.0
-    # @version 1.20.0
+    # @version 2.1.0
     # rubocop:disable Metrics/MethodLength
     def read_lock_info(lock_key, now, live_read_locks, read_locks_data, read_locks_data_at)
       return nil if live_read_locks.empty?
@@ -310,7 +310,8 @@ module RedisQueuedLocks::Acquirer::Locks
 
         # NOTE: acquirer and host ids are not stored in the read lock data (both are derived from
         #   the acquirer id): they are the first fields like in the write lock info (read lock data
-        #   of older versions contains them with the same values);
+        #   of older versions contains them with the same values); a registry member that is not
+        #   an acquirer id (manual writes) has no host: `nil`;
         # @type var reader: Hash[String,String|Float|Integer|nil]
         reader = {
           'acq_id' => acquirer_id,

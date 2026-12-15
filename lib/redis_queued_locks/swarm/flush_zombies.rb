@@ -323,6 +323,7 @@ class RedisQueuedLocks::Swarm::FlushZombies < RedisQueuedLocks::Swarm::SwarmElem
     #
     # @api private
     # @since 1.20.0
+    # @version 2.1.0
     def flush_zombie_read_locks(
       redis_client,
       lock_readers_keys,
@@ -340,6 +341,8 @@ class RedisQueuedLocks::Swarm::FlushZombies < RedisQueuedLocks::Swarm::SwarmElem
 
       redis_client.pipelined do |pipeline|
         lock_readers_keys.each_with_index do |lock_readers_key, index|
+          # NOTE: (manual writes) a member that is not an acquirer id has no host (`nil`): it is
+          #   never a zombie read lock (it stays in the registry, both lookup modes);
           zombie_readers = read_lock_acquirers[index].select do |acquirer_id|
             zombie_hosts.include?(
               RedisQueuedLocks::Resource.host_identifier_from_acquirer(acquirer_id)
@@ -374,6 +377,7 @@ class RedisQueuedLocks::Swarm::FlushZombies < RedisQueuedLocks::Swarm::SwarmElem
     #
     # @api private
     # @since 1.20.0
+    # @version 2.1.0
     def flush_zombie_requests(redis_client, lock_queues, zombie_hosts, zombie_acquirers)
       # NOTE: (pipeline layout) one reply (queued acquirers) per queue in the batch order
       # @type var queued_acquirers: Array[Array[String]]
@@ -383,6 +387,8 @@ class RedisQueuedLocks::Swarm::FlushZombies < RedisQueuedLocks::Swarm::SwarmElem
 
       redis_client.pipelined do |pipeline|
         lock_queues.each_with_index do |lock_queue, index|
+          # NOTE: (manual writes) a member that is not an acquirer id has no host (`nil`): it is
+          #   never a zombie request (it stays in the queue, both lookup modes);
           zombie_requests = queued_acquirers[index].select do |acquirer_id|
             zombie_hosts.include?(
               RedisQueuedLocks::Resource.host_identifier_from_acquirer(acquirer_id)

@@ -164,7 +164,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
         )
         if precheck_failure
           inter_result, failed_lock_index = precheck_failure
-          next
+          next nil
         end
       end
 
@@ -1032,7 +1032,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     )
 
     # NOTE: same-process conflicts are processed by the attempt (conflict strategies)
-    return if lock_states.any? { |lock_state| lock_state[:conflict_rw_mode] != nil }
+    return nil if lock_states.any? { |lock_state| lock_state[:conflict_rw_mode] != nil }
 
     if fail_fast
       # NOTE: the fail-fast check of the attempt (Fast-Step X0) without same-process conflicts
