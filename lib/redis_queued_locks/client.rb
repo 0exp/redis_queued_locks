@@ -1343,6 +1343,161 @@ class RedisQueuedLocks::Client
   end
   alias_method :release_current_locks, :clear_current_locks
 
+  # Release all locks (write and read) of the passed acquirer and remove this acquirer from all
+  # lock queues (write and read), whatever its host is;
+  #
+  # This is a cleanup helper intended for operational and debugging scenarios (for example: a
+  # thread/fiber is killed and you need to cleanup all RQL locks and lock requests it left).
+  #
+  # Locks are found via the keyspace SCAN or via the lock index (`config['lock_index_enabled']`).
+  # Known limitation (the same as `#clear_locks_of`): a write lock owner is checked and the lock
+  # is deleted in two round trips without `WATCH`.
+  #
+  # Identifiers can be extracted via `#current_acquirer_id` or from the lock data
+  # (`#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`).
+  #
+  # @param acquirer_id [String] Acquirer identifier whose locks/requests should be released.
+  # @option lock_scan_size [Integer]
+  # @option queue_scan_size [Integer]
+  # @option logger [::Logger,#debug]
+  # @option instrumenter [#notify] See `config['instrumenter']` docs for details.
+  # @option instrument [NilClass,Any]
+  # @option log_sampling_enabled [Boolean]
+  # @option log_sampling_percent [Integer]
+  # @option log_sampler [#sampling_happened?,Module<RedisQueuedLocks::Logging::Sampler>]
+  # @option log_sample_this [Boolean]
+  # @option instr_sampling_enabled [Boolean]
+  # @option instr_sampling_percent [Integer]
+  # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
+  # @option instr_sample_this [Boolean]
+  # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
+  #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
+  #
+  # @example Release locks of the current acquirer (any host):
+  #   client.clear_locks_of_acquirer(client.current_acquirer_id)
+  #
+  # @see #clear_locks_of
+  # @see #clear_locks_of_host
+  # @see #current_acquirer_id
+  #
+  # @api public
+  # @since 2.1.0
+  def clear_locks_of_acquirer(
+    acquirer_id,
+    lock_scan_size: config['clear_locks_of__lock_scan_size'],
+    queue_scan_size: config['clear_locks_of__queue_scan_size'],
+    logger: config['logger'],
+    instrumenter: config['instrumenter'],
+    instrument: nil,
+    log_sampling_enabled: config['log_sampling_enabled'],
+    log_sampling_percent: config['log_sampling_percent'],
+    log_sampler: config['log_sampler'],
+    log_sample_this: false,
+    instr_sampling_enabled: config['instr_sampling_enabled'],
+    instr_sampling_percent: config['instr_sampling_percent'],
+    instr_sampler: config['instr_sampler'],
+    instr_sample_this: false
+  )
+    RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer.release_locks_of_acquirer(
+      acquirer_id,
+      redis_client,
+      lock_scan_size,
+      queue_scan_size,
+      config['lock_index_enabled'],
+      logger,
+      instrumenter,
+      instrument,
+      log_sampling_enabled,
+      log_sampling_percent,
+      log_sampler,
+      log_sample_this,
+      instr_sampling_enabled,
+      instr_sampling_percent,
+      instr_sampler,
+      instr_sample_this
+    )
+  end
+  alias_method :release_locks_of_acquirer, :clear_locks_of_acquirer
+
+  # Release all locks (write and read) of all acquirers of the passed host (a host is a thread of
+  # a process/ractor, its acquirers are the fibers of this thread) and remove the requests of
+  # these acquirers from all lock queues (write and read);
+  #
+  # This is a cleanup helper intended for operational and debugging scenarios (for example: a
+  # thread is killed and you need to cleanup all RQL locks and lock requests of its fibers).
+  # The host of a read lock and of a lock request is derived from its acquirer id.
+  #
+  # Locks are found via the keyspace SCAN or via the lock index (`config['lock_index_enabled']`).
+  # Known limitation (the same as `#clear_locks_of`): a write lock owner is checked and the lock
+  # is deleted in two round trips without `WATCH`.
+  #
+  # Identifiers can be extracted via `#current_host_id`, `#possible_host_ids` or from the lock data
+  # (`#lock_info`, `#locks_info`, `#queue_info`, `#queues_info`).
+  #
+  # @param host_id [String] Host identifier whose locks/requests should be released.
+  # @option lock_scan_size [Integer]
+  # @option queue_scan_size [Integer]
+  # @option logger [::Logger,#debug]
+  # @option instrumenter [#notify] See `config['instrumenter']` docs for details.
+  # @option instrument [NilClass,Any]
+  # @option log_sampling_enabled [Boolean]
+  # @option log_sampling_percent [Integer]
+  # @option log_sampler [#sampling_happened?,Module<RedisQueuedLocks::Logging::Sampler>]
+  # @option log_sample_this [Boolean]
+  # @option instr_sampling_enabled [Boolean]
+  # @option instr_sampling_percent [Integer]
+  # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
+  # @option instr_sample_this [Boolean]
+  # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
+  #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
+  #
+  # @example Release locks of the current host:
+  #   client.clear_locks_of_host(client.current_host_id)
+  #
+  # @see #clear_locks_of
+  # @see #clear_locks_of_acquirer
+  # @see #current_host_id
+  # @see #possible_host_ids
+  #
+  # @api public
+  # @since 2.1.0
+  def clear_locks_of_host(
+    host_id,
+    lock_scan_size: config['clear_locks_of__lock_scan_size'],
+    queue_scan_size: config['clear_locks_of__queue_scan_size'],
+    logger: config['logger'],
+    instrumenter: config['instrumenter'],
+    instrument: nil,
+    log_sampling_enabled: config['log_sampling_enabled'],
+    log_sampling_percent: config['log_sampling_percent'],
+    log_sampler: config['log_sampler'],
+    log_sample_this: false,
+    instr_sampling_enabled: config['instr_sampling_enabled'],
+    instr_sampling_percent: config['instr_sampling_percent'],
+    instr_sampler: config['instr_sampler'],
+    instr_sample_this: false
+  )
+    RedisQueuedLocks::Acquirer::ReleaseLocksOfHost.release_locks_of_host(
+      host_id,
+      redis_client,
+      lock_scan_size,
+      queue_scan_size,
+      config['lock_index_enabled'],
+      logger,
+      instrumenter,
+      instrument,
+      log_sampling_enabled,
+      log_sampling_percent,
+      log_sampler,
+      log_sample_this,
+      instr_sampling_enabled,
+      instr_sampling_percent,
+      instr_sampler,
+      instr_sample_this
+    )
+  end
+  alias_method :release_locks_of_host, :clear_locks_of_host
+
   # @option scan_size [Integer]
   #   The batch of scanned keys for Redis'es SCAN command.
   # @option with_info [Boolean]

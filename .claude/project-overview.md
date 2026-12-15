@@ -162,6 +162,8 @@ AcquireLock Step 0.1 / LockSeries Step 0.1              name -> Integer, range -
 | `locks`, `locks_info`, `queues`, `queues_info`, `keys` | `acquirer/locks.rb`, `queues.rb`, `keys.rb` (keyspace SCAN or lock index: `lock_index_enabled`) |
 | `clear_locks` / `release_locks` | `acquirer/release_all_locks.rb` |
 | `clear_locks_of` / `release_locks_of`, `clear_current_locks` / `release_current_locks` | `acquirer/release_locks_of.rb` |
+| `clear_locks_of_acquirer` / `release_locks_of_acquirer` | `acquirer/release_locks_of_acquirer.rb` |
+| `clear_locks_of_host` / `release_locks_of_host` | `acquirer/release_locks_of_host.rb` |
 | `clear_dead_requests` | `acquirer/clear_dead_requests.rb` (`by_priority: true` reads the first request of each priority band instead of all requests) |
 | `reindex_locks` | `acquirer/reindex_locks.rb` (adds keys without lock index entries to the lock index: one SCAN pass; works in both modes) |
 | `current_acquirer_id` (`current_acq_id`, `acq_id`), `current_host_id` (`current_hst_id`, `hst_id`), `possible_host_ids` | `resource.rb` |
@@ -311,12 +313,17 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   `timeout`/`retry_count` nil or >= 0, `retry_delay`/`retry_jitter`/`lock_index_grace_period` >= 0
   (`AcquireLock`, `LockSeries`),
   scan/batch sizes, `dead_ttl`, reindexing `queue_ttl` > 0 (operation modules), `zombie_ttl` and the
-  zombie scan sizes > 0 (`Swarm` facade: `SwarmArgumentError`).
+  zombie scan sizes > 0 (`Swarm` facade: `SwarmArgumentError`); `acquirer_id` of `clear_locks_of_acquirer` and `host_id`
+  of `clear_locks_of_host` are non-empty Strings (checked before the scan sizes).
 - RW-aware operations: `unlock` (write lock + readers + reader data + both queues + the lock index entry (the enabled lock index), same result shape; one release
   `MULTI` that also reads the readers registry, then one `DEL` of the released readers' data only when readers existed:
   1 round trip without readers; trade-off: a released reader that obtains a new read lock in between loses its new data),
   `clear_locks`, `clear_locks_of`/`clear_current_locks` (host derived from acq id via
-  `Resource.host_identifier_from_acquirer`), `clear_dead_requests`, `flush_zombies`/`zombie_*`
+  `Resource.host_identifier_from_acquirer`), `clear_locks_of_acquirer` (write locks by `acq_id`, read locks and requests by
+  the member: `ZREM` + reader data `DEL`, one round trip per batch), `clear_locks_of_host` (write locks by `hst_id`, read
+  locks and requests of all acquirers of the host: `ZRANGE` of the members, host derived from each member, then `ZREM` +
+  reader data `DEL`: two round trips per batch; a host is a thread, its acquirers are the fibers of the thread),
+  `clear_dead_requests`, `flush_zombies`/`zombie_*`
   (zombie readers reported as their registry key), `locked?`, `queued?`, `lock_info` (read info:
   `'rw_mode' => 'read'`, `'rem_ttl'`, `'readers' => [reader data + rem_ttl]` when no write lock),
   `queue_info` (`'read_lock_queue'`/`'read_queue'` when present), `locks`/`locks_info`, `queues`/`queues_info`;
@@ -329,7 +336,8 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   them): `Resource.host_identifier_from_acquirer` is total (`nil` for a string without the `rql:acq:` prefix or the four `/`
   separators, never an error or a wrong host): `'hst_id' => nil` in `queue_info`/`queues_info` and in the readers of
   `lock_info`/`locks_info`, never a member of a zombie host (the swarm keeps such members in both lookup modes), never the
-  host of a `clear_locks_of` acquirer (no read locks are released for it); a member with non-UTF-8 bytes (a binary string from
+  host of a `clear_locks_of` acquirer (no read locks are released for it), never a member of a `clear_locks_of_host` host
+  (`clear_locks_of_acquirer` drops it by the member itself); a member with non-UTF-8 bytes (a binary string from
   redis-client): "Strings of different encodings" below.
 - Strings of different encodings (`logic.md#18`): lock names are arbitrary (from Redis: UTF-8, or binary with non-UTF-8
   bytes), acquirer ids are ASCII by default (a custom `uniq_identifier` can give non-ASCII symbols), members of manual writes
@@ -455,8 +463,8 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
 
 - Lock request queues have TTL only with the enabled lock index: `PEXPIRE NX` + `GT` with the queue ttl on each queueing (the queue lives as long as its latest request).
 
-- Lock lookup modes of all lock-iterating operations (`locks`/`locks_info`, `queues`/`queues_info`, `keys`, `clear_locks`, `clear_locks_of`/`clear_current_locks`, `clear_dead_requests`, `flush_zombies` and the zombie flusher, `zombie_locks`/`zombie_acquirers`/`zombies_info`), switched by `config['lock_index_enabled']` (client-wide, `false` by default; `Client`/`Swarm` read it and pass it to the modules, the zombie flusher Ractor gets a copy at spawn). Each module keeps both lookups side by side (shared processing in one copy):
-  - keyspace (disabled lock index, default): one SCAN pass over `KEY_PATTERN` (or `ALL_LOCK_QUEUES_PATTERN` for queues), keys classified by `Resource.lock_key_family`, per-key commands in pipelined batches collected across SCAN pages (`scan_locks`, `scan_queues`, `each_lock_queue`, `flush_keyspace_zombies`, `each_keyspace_zombie_lock`, inline SCAN branches in `keys`/`clear_locks`/`clear_locks_of`); no lock index commands at all;
+- Lock lookup modes of all lock-iterating operations (`locks`/`locks_info`, `queues`/`queues_info`, `keys`, `clear_locks`, `clear_locks_of`/`clear_current_locks`, `clear_locks_of_acquirer`, `clear_locks_of_host`, `clear_dead_requests`, `flush_zombies` and the zombie flusher, `zombie_locks`/`zombie_acquirers`/`zombies_info`), switched by `config['lock_index_enabled']` (client-wide, `false` by default; `Client`/`Swarm` read it and pass it to the modules, the zombie flusher Ractor gets a copy at spawn). Each module keeps both lookups side by side (shared processing in one copy):
+  - keyspace (disabled lock index, default): one SCAN pass over `KEY_PATTERN` (or `ALL_LOCK_QUEUES_PATTERN` for queues), keys classified by `Resource.lock_key_family`, per-key commands in pipelined batches collected across SCAN pages (`scan_locks`, `scan_queues`, `each_lock_queue`, `flush_keyspace_zombies`, `each_keyspace_zombie_lock`, inline SCAN branches in `keys`/`clear_locks`/`clear_locks_of`/`clear_locks_of_acquirer`/`clear_locks_of_host`); no lock index commands at all;
   - lock index (enabled): one `ZSCAN` pass over `rql:index:locks` (lock names; names with an expired score are skipped: `Resource.lock_index_score_expired?`, ZSCAN scores are Strings, the `+inf` score of a key without TTL (`"inf"`) never expires) in batches of `scan_size`/`batch_size` lock names collected across ZSCAN pages, the lock keys are derived from the names (`prepare_lock_key`, `prepare_lock_readers`, both queues, reader data via registry members), per-key commands in pipelined batches; the full keyspace is never scanned. Each module has its own copy of the iteration (`each_lock_name_batch`, duplicated on purpose: module independence; `index_locks`, `index_queues`, `flush_lock_index_zombies`, `each_lock_index_zombie_lock`). Info queries check key existence (`EXISTS`); `clear_locks` deletes the keys of a batch with one `DEL` in a `MULTI` with the `ZREM` of the batch names; `clear_locks`/`clear_dead_requests`/`flush_zombies` prune expired names first.
 - `reindex_locks`: one SCAN pass over `KEY_PATTERN` (keys classified by `Resource.lock_key_family`) that adds keys without index entries to the lock index; it works regardless of the mode (it is needed after enabling the lock index).
 - Acquirer ID: `rql:acq:<pid>/<thread>/<fiber>/<ractor>/<identity>`
@@ -490,7 +498,7 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
   - pruning: `ZREMRANGEBYSCORE <index> -inf <now - 1>` in every queueing pipeline (amortized, no background jobs) and in `flush_zombies`,
     `clear_locks`, `clear_dead_requests`; lock-iterating operations skip names with an expired score (`+inf`: never);
   - removal: only together with the deletion of all indexed keys of the name in one `MULTI` (`unlock`: `ZREM` in the release transaction;
-    `clear_locks`: `DEL` of the batch keys + `ZREM` of the batch names); never remove a name while some of its keys can stay (`clear_locks_of`,
+    `clear_locks`: `DEL` of the batch keys + `ZREM` of the batch names); never remove a name while some of its keys can stay (`clear_locks_of`, `clear_locks_of_acquirer`, `clear_locks_of_host`,
     `yield_expire` releases, `flush_zombies` keep the names).
 - Migration: keys of older RQL versions and keys created with the disabled lock index have no entries: `reindex_locks` (one SCAN pass:
   `PEXPIRE NX` queue ttl for queues, `PTTL` of locks/registries/queues, `ZADD GT <now + pttl + grace>`; `-1` => `+inf`; idempotent)
@@ -505,7 +513,7 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
 `extendable_reentrant_lock_obtained`, `lock_hold_and_release`, `reentrant_lock_hold_completes`,
 `lock_obtaining_failed`, `lock_series_intermediate_lock_obtained`, `lock_series_lock_obtained`, `lock_series_lock_obtaining_failed`, `lock_series_obtained`,
 `lock_series_hold_and_release`, `lock_series_obtaining_failed`, `lock_auto_extended`, `lock_auto_extension_failed`, `auto_extended_lock_lost`, `lock_hold_limit_reached`, `lock_hold_limit_extended`, `explicit_lock_release`,
-`explicit_all_locks_release`, `release_locks_of`, `explicit_read_lock_release`, `extend_lock_ttl`, `clear_dead_requests`,
+`explicit_all_locks_release`, `release_locks_of`, `release_locks_of_acquirer`, `release_locks_of_host`, `explicit_read_lock_release`, `extend_lock_ttl`, `clear_dead_requests`,
 `reindex_locks`. Observability rule (`logic.md#16`): logic that changes keys is logged and instrumented, the lock
 acquirement per meaningful outcome (visitors; `lock_obtaining_failed` with the failure `result` also before a raised
 acquirement error), each mutation operation with one log line + one event of the whole operation (the same name and data,

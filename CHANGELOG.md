@@ -1,5 +1,9 @@
 ## [Unreleased]
 ### Added
+- `#clear_locks_of_acquirer` (aka `#release_locks_of_acquirer`): release all locks and lock requests of the concrete acquirer id only
+  (`"redis_queued_locks.release_locks_of_acquirer"` log and instrumentation event);
+- `#clear_locks_of_host` (aka `#release_locks_of_host`): release all locks and lock requests of all acquirers of the concrete host id
+  (`"redis_queued_locks.release_locks_of_host"` log and instrumentation event);
 - **[Claude instructions]** code navigation rule: definitions and usages via the `LSP` tool (the ruby-lsp plugin enabled in `.claude/settings.json`), grep for text;
 - **[Claude instructions]** explicit `nil` results rule: `return nil if ...`/`next nil if ...` where `nil` is the result, a bare `return`/`next`
   only in void methods and blocks whose value is not used;
