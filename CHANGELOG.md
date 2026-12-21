@@ -12,6 +12,7 @@
 - **[Claude instructions]** the observability rules cover tracing (trace visitors, one span per mutation operation, the sampling decision once per operation);
   the Steep pitfall of type annotations inside the line range of an `ensure`;
 - **[Dev dependencies]** `opentelemetry-sdk`: the specs of the OpenTelemetry tracer (in-memory span exporter);
+- **[CI]** the OpenTelemetry tracer specs also run with the minimal supported `opentelemetry-api` (`1.0.0`), the RBS stub of the API is checked against the gem;
 
 ## [2.1.0] - 2026-12-15
 ### Added

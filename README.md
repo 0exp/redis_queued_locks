@@ -128,7 +128,8 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
 - Redis Protocol: `RESP3`;
 - gem `redis-client`: `~> 0.20`;
 - Ruby: `>= 4.0`;
-- (optional) gem `opentelemetry-api`: `~> 1.0` (required by your application for the [OpenTelemetry tracer](#tracing));
+- (optional) gem `opentelemetry-api`: `~> 1.0` (`1.0.0` and any later `1.x`; CI tests the oldest `1.0.0` and a recent `1.x`;
+  required by your application for the [OpenTelemetry tracer](#tracing));
 
 ---
 
@@ -4453,7 +4454,7 @@ operation or nothing). See [Tracing Configuration](#tracing-configuration) secti
 
 - `RedisQueuedLocks::Tracing::VoidTracer` - the tracer that does nothing (no spans, no sampling decisions), used by default;
 - `RedisQueuedLocks::Tracing::OpenTelemetry` - **OpenTelemetry** tracer (RQL has no dependency on OpenTelemetry: the `opentelemetry-api`
-  gem should be required in your application, the SDK and the exporters are configured by your application):
+  gem (`~> 1.0`, see [Requirements](#requirements)) should be required in your application, the SDK and the exporters are configured by your application):
   - the spans of the `redis_queued_locks` tracer (with the version of the gem) of the global tracer provider (`OpenTelemetry.tracer_provider`), kind `:internal`;
   - a started span becomes the current one: the spans of your block of code and the Redis commands of the Redis instrumentation
     (`opentelemetry-instrumentation-redis`) are nested in it;
@@ -4746,6 +4747,14 @@ bundle exec rake rspec
 bundle exec rake rspec:parallel
 WORKERS=4 bundle exec rake rspec:parallel
 bundle exec rake "rspec:parallel[spec/redis_queued_locks_spec.rb]" # spec files/filters
+```
+
+- Tests of the [OpenTelemetry tracer](#tracing) with the minimal supported `opentelemetry-api` (`1.0.0`, see [Requirements](#requirements)):
+  the bundle of `gemfiles/opentelemetry_api_min.gemfile` (the gems of `Gemfile` + the minimal API; rebuild its lockfile from `Gemfile.lock`
+  after a change of the dependencies: see the gemfile):
+```shell
+BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle install
+BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'
 ```
 
 - Linting (`Rubocop`+`RBS`):

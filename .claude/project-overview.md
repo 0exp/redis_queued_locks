@@ -547,7 +547,9 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   that leaves the span or `nil`, detach + finish). Attribute Hashes are read-only for the tracer (`Hash[Symbol | String, untyped]`):
   Symbol keys = the RQL attributes, String keys = the custom attributes of the user (`trace_attributes:`).
   Implementations: `Tracing::VoidTracer` (default: no spans, no sampling decisions: `should_trace?` is `false` for it),
-  `Tracing::OpenTelemetry` (adapter, no gem dependency: the `opentelemetry-api` of the application, `sig/vendor/opentelemetry.rbs`;
+  `Tracing::OpenTelemetry` (adapter, no gem dependency: the `opentelemetry-api` `~> 1.0` of the application (README "Requirements"; the
+  locked API and the minimal `1.0.0` are checked in CI: `gemfiles/opentelemetry_api_min.gemfile`), `sig/vendor/opentelemetry.rbs` (the used
+  API subset, checked against the gem by `spec/redis_queued_locks/opentelemetry_api_stub_spec.rb`);
   the `redis_queued_locks` tracer of the global provider with the gem version, kind `:internal`; `Context.attach` on start,
   `detach` + `finish` in an `ensure` on finish; the handle is `OpenTelemetry::SpanHandle` (span + context token); `start_root_span` =
   `Tracer#start_root_span` with `Trace::Link`s to the span contexts of the handles; Symbol attribute names get the
@@ -681,8 +683,9 @@ lib/redis_queued_locks/
   resource.rb                      keys and identities
   data.rb, errors.rb, utilities.rb, utilities/lock.rb, debugger/, version.rb
 sig/                               RBS mirror of lib/ + sig/vendor stubs (redis_client, active_support, semantic_logger, opentelemetry), manifest.yml (dependencies of the signatures)
-spec/                              redis_queued_locks_spec.rb (~10.5k lines, integration: shared examples run with both lock lookup modes), redis_queued_locks/config_spec.rb (Redis-free: `Config#[]` RBS table == `setting` registry), spec_helper.rb, setup_simplecov.rb, support/parallel_runner.rb (the `rake rspec:parallel` runner, not a spec)
+spec/                              redis_queued_locks_spec.rb (~10.5k lines, integration: shared examples run with both lock lookup modes), redis_queued_locks/config_spec.rb (Redis-free: `Config#[]` RBS table == `setting` registry), redis_queued_locks/opentelemetry_api_stub_spec.rb (Redis-free: `sig/vendor/opentelemetry.rbs` == the loaded `opentelemetry-api`), spec_helper.rb, setup_simplecov.rb, support/parallel_runner.rb (the `rake rspec:parallel` runner, not a spec)
 .github/workflows/                 tests, lint, typecheck-static, typecheck-runtime
+gemfiles/                          opentelemetry_api_min.gemfile + lockfile (the main `Gemfile` + the minimal supported `opentelemetry-api`: the OpenTelemetry specs in CI)
 .claude/                           this overview, rules/*.md (path-scoped rules), settings.json (shared Claude Code settings: the ruby-lsp plugin of the `LSP` tool, rules/code-navigation.md), skills/rql-code-review (review of the changes), skills/rql-project-full-review (full audit of the repository, on request)
 bin/console, bin/setup             dev scripts
 Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
@@ -708,7 +711,7 @@ Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
   - `.rubocop.yml`: Ruby sources (general, rake, rspec presets; plugins rubocop-rspec, -performance, -rake, -thread_safety); several Metrics cops disabled
   - `.rubocop.rbs.yml`: RBS cops only (rbs preset, plugin rubocop-on-rbs, no project index): `RBS/*` on `sig/**/*.rbs` and `RBSInline/*` on inline annotations in `lib/**/*.rb`; Ruby cop departments are excluded explicitly because inline `# rubocop:enable` directives would re-enable them despite `DisabledByDefault`
 - rake, bundler, pry, pry-doc, reline, activesupport 8.1
-- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example)
+- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example); `gemfiles/opentelemetry_api_min.gemfile`: the same bundle with `opentelemetry-api` 1.0.0 (SDK 1.0.x), its own lockfile rebuilt from `Gemfile.lock` after a dependency change (the command is in the gemfile; CI installs it frozen)
 - ruby-lsp 0.26 (`Gemfile`): the language server of the Claude Code `LSP` tool (the `ruby-lsp` plugin enabled in `.claude/settings.json`; usage rules: `.claude/rules/code-navigation.md`)
 
 ### Rake tasks
@@ -720,7 +723,7 @@ All workflows skip a push that changes only the gem documentation files (`paths-
 
 | Workflow | Command |
 |---|---|
-| tests | `bundle exec rake rspec:parallel` (with a Redis service; 4 workers on the 4-core runner; `tmp/rspec_parallel/durations.json` restored/saved with `actions/cache` (a new key per run, `restore-keys` prefix) to balance the workers; the worker logs are uploaded as an artifact on failure; `timeout-minutes: 15`: a hung example fails the job instead of holding the runner for the default 6 hours) |
+| tests | `bundle exec rake rspec:parallel` (with a Redis service; 4 workers on the 4-core runner; `tmp/rspec_parallel/durations.json` restored/saved with `actions/cache` (a new key per run, `restore-keys` prefix) to balance the workers; the worker logs are uploaded as an artifact on failure; `timeout-minutes: 15`: a hung example fails the job instead of holding the runner for the default 6 hours); then the OpenTelemetry tracer specs and the API stub check with the minimal `opentelemetry-api` (`BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile`, frozen, `BUNDLE_PATH` of the main bundle: the gems are reused; `bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'`) |
 | lint | `bundle exec rake rubocop` (precompiled native gems: no `BUNDLE_FORCE_RUBY_PLATFORM`, a rubydex 0.4.1 source build on the runner flags constants as `@deprecated` and breaks `Lint/DeprecatedReference`) |
 | typecheck-static | `bundle exec rbs collection install && bundle exec rake steep:check -j 10` |
 | typecheck-runtime | `bundle exec rbs collection install && RBS_TEST_RAISE=true RUBYOPT='-rbundler/setup -rrbs/test/setup' RBS_TEST_OPT='-I sig' RBS_TEST_LOGLEVEL=error RBS_TEST_TARGET='RedisQueuedLocks::*' RBS_TEST_SKIP='::RedisQueuedLocks::Swarm::FlushZombies,::RedisQueuedLocks::Swarm::SwarmElement::Isolated,::RedisQueuedLocks::Swarm::RedisClientBuilder' bundle exec rake rspec:parallel` (blocking; parallel as tests: 4 workers, `tmp/rspec_parallel/durations-rbs.json` cached with its own `rspec-rbs-durations-` keys, the worker logs uploaded on failure; `RUBY_TCP_NO_FAST_FALLBACK=1` in the job env: no resolver threads per Redis connection (on a shared CPU they stretched the connection storm of the specs past its connect timeout and raced the closed resolution pipe, `Thread.abort_on_exception` turns either into a dead worker); serial until the runtime checks got cheaper (`Config#config_state` skip, 10 rounds of the sampling examples): the RBS hooks kept the workers on the CPU, and parallel workers on the runner (4 vCPU = 2 physical cores) starved the timing-sensitive examples: Redis connect timeouts with 4 workers, swarm flush waits with 2; Ractor-executed methods are skipped: `RBS_TEST_SKIP` + `%a{rbs:test:skip}` in `resource.rbs`/`utilities.rbs`; `Config#config_state` is skipped for speed (`config.rbs`, `type-checking.md#15`); gems come from the `bundler-cache` of `ruby/setup-ruby` as in the other jobs; `timeout-minutes: 20`) |

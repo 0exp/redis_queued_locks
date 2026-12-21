@@ -6233,8 +6233,16 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(spans.values.map(&:trace_id).uniq.size).to eq(1)
 
         lock_span = spans['redis_queued_locks.lock']
-        expect(lock_span.instrumentation_scope.name).to eq('redis_queued_locks')
-        expect(lock_span.instrumentation_scope.version).to eq(RedisQueuedLocks::VERSION)
+        # NOTE: (older opentelemetry-sdk) the scope of the span is `instrumentation_library`
+        #   (the minimal `opentelemetry-api` of the CI: `gemfiles/opentelemetry_api_min.gemfile`)
+        instrumentation_scope =
+          if lock_span.respond_to?(:instrumentation_scope)
+            lock_span.instrumentation_scope
+          else
+            lock_span.instrumentation_library
+          end
+        expect(instrumentation_scope.name).to eq('redis_queued_locks')
+        expect(instrumentation_scope.version).to eq(RedisQueuedLocks::VERSION)
         expect(lock_span.kind).to eq(:internal)
         expect(lock_span.status.code).to eq(OpenTelemetry::Trace::Status::UNSET)
         expect(lock_span.attributes).to include(
