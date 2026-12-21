@@ -9,9 +9,10 @@ module RedisQueuedLocks
 
   # NOTE: (tracing) the span handle is an object of the tracer (`untyped`);
   interface _Traceable
-    def start_span: (String name, Hash[Symbol, untyped] attributes) -> untyped
-    def add_event: (untyped span, String name, Hash[Symbol, untyped] attributes) -> void
-    def finish_span: (untyped span, Hash[Symbol, untyped] attributes, ::Exception? error) -> void
+    def start_span: (String name, Hash[Symbol | String, untyped] attributes) -> untyped
+    def start_root_span: (String name, Hash[Symbol | String, untyped] attributes, Array[untyped] linked_spans) -> untyped
+    def add_event: (untyped span, String name, Hash[Symbol | String, untyped] attributes) -> void
+    def finish_span: (untyped span, Hash[Symbol | String, untyped] attributes, ::Exception? error) -> void
   end
 
   type loggerObj = Object & _Loggable
@@ -24,6 +25,8 @@ module RedisQueuedLocks
   # NOTE: (lock request priorities) an Integer priority or a priority name of
   #   `config['lock_priorities']` (resolved by `AcquireLock.acquire_lock`);
   type lockPriority = Integer | Symbol
+  # NOTE: (tracing) the lock names in the span attributes (`trace_lock_names`);
+  type traceLockNames = :plain | :digest | :hidden
 
   extend ::RedisQueuedLocks::Debugger::Interface
 end

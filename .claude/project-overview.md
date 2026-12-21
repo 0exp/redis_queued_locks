@@ -191,9 +191,9 @@ AcquireLock Step 0.1 / LockSeries Step 0.1              name -> Integer, range -
 - `RedisQueuedLocks::LockKeeper`: one per `Client` (`client.lock_keeper`, forwarded as the internal keyword `lock_keeper:`, like `lock_priorities:`), one thread `rql.lock_keeper`. No module-level state: a client lives in its Ractor. The only stateful object of the lock path: `Acquirer::*` stay stateless and get it as an argument.
 - `LockKeeper::Lease`: one per block of code, not per lock: the block is interrupted once and the hold limit is one for the whole block (a series with several lost locks would get several `Thread#raise`s otherwise, the second one reaches the application as an internal exception); the locks are parallel arrays (the series arrays as is; one-element arrays for `lock`).
 - Connection: `redis_client.config.new_client` (own connection, no new settings; plain client, pool, sentinel). The client's `RedisClient` can be one connection: using it from another thread is the issue #10 protocol desync. Not a swarm element: the swarm is opt-in and its `redis_config.*` default to localhost.
-- Settings: `config['lock_keeper.*']` (`idle_timeout`, `min_idle_wake_up_interval`, `extension_retry_ratio`, `extension_batching_ratio`, `schedule_slot`, `fiber_interruption_timeout`, `fiber_interruption_wait_step`), the keeper gets the client (`LockKeeper.new(client)`, like `Swarm`) and reads them into its attributes in `load_settings`: at the creation and at each start of the thread (`run_keeper_thread`, under `sync`, followed by `rebuild_schedule`: the slots of the registered leases are recomputed with the new `schedule_slot`; `schedule`/`unschedule` must use one slot length, so the settings never change while the thread runs). A changed setting takes effect at the next start of the thread. `EXTEND_LOCK_LUA_LOST_LOCK_REPLY` stays a constant: it is the reply of the extension scripts.
+- Settings: `config['lock_keeper.*']` (`idle_timeout`, `min_idle_wake_up_interval`, `extension_retry_ratio`, `extension_batching_ratio`, `schedule_slot`, `fiber_interruption_timeout`, `fiber_interruption_wait_step`, `trace_ticks`), the keeper gets the client (`LockKeeper.new(client)`, like `Swarm`) and reads them into its attributes in `load_settings`: at the creation and at each start of the thread (`run_keeper_thread`, under `sync`, followed by `rebuild_schedule`: the slots of the registered leases are recomputed with the new `schedule_slot`; `schedule`/`unschedule` must use one slot length, so the settings never change while the thread runs). A changed setting takes effect at the next start of the thread. `EXTEND_LOCK_LUA_LOST_LOCK_REPLY` stays a constant: it is the reply of the extension scripts.
 - Lifecycle: `start` (`AcquireLock`/`LockSeries` Step 1.1, before the lock is obtained: connecting takes several round trips, a slow start under load eats the first lease) → `keep` (in `yield_expire`/`lock_series`, inside the `ensure` scope of the release: an interrupted caller leaves a lease on a released lock, the next tick drops it) → `forget` (before the release: the keeper can not report a released lock as a lost one). The thread starts on demand, stops after `config['lock_keeper.idle_timeout']` (`#idle_timeout`) without new leases (counted from the last `keep`: a short block can end before the thread gets the GVL, so the leases it sees say nothing), and is revived by the next `start`/`keep` (`Thread#alive?`, a new process: `fork` keeps no threads; the leases of the parent are dropped by the pid check: a child never extends the locks of the parent). Without leases the thread keeps waking up each last extension interval, `min_idle_wake_up_interval` at least: `keep` wakes it only for an earlier extension (`@wake_at`), so a stream of short blocks of one ttl costs no context switch per block.
-- Tick: leases due now (and in `extension_interval / extension_batching_ratio` of the nearest one) → one pipeline with one `EVAL` per lock; replies by position (one per lock that is not lost). Time is taken before the commands, all deadlines are counted from the start of the successful attempt (`try_start_time`) or of the tick.
+- Tick: leases due now (and in `extension_interval / extension_batching_ratio` of the nearest one) → one pipeline with one `EVAL` per lock; replies by position (one per lock that is not lost); with `lock_keeper.trace_ticks` the pipeline of a tick with traced leases runs inside the tick root spans (see "Tracing"). Time is taken before the commands, all deadlines are counted from the start of the successful attempt (`try_start_time`) or of the tick.
 - Timer wheel (under `sync`): slots of `schedule_slot` (10 ms) by `next_extension_at` (`@buckets` slot => leases, sorted `@slot_keys`), so the work under the lock does not grow with the number of running blocks (a wake-up with 1k/10k/100k leases: 0.001 ms; the former scan of the registry took 0.04/0.4/13.6 ms and blocked `keep`/`forget`). `keep`/`forget` schedule/unschedule in O(1) (an empty slot stays till its time and is reused by a stream of short blocks: no slot per block; `planned_extension_at` drops empty front slots); `take_due_leases` takes the due slots out, the tick puts the kept leases back in one section (`reschedule`), the membership checks of a tick are one section too; a limit moved by `hold_for` after the tick has found it reached (`stop_hold` → `:moved`) is extended with the others. A new thread rebuilds the schedule from the registry (`rebuild_schedule`: a killed thread can leave the leases of its tick out). The global `sync` stays on purpose: a single owner thread with a queue of leases was tried and rejected (one consumer with its share of the GVL can not drain a stream of blocks; with real locks both designs kept 240/240 extensions under 16-32 churn threads).
 - Schedule: the first extension at `max(ttl / 3, ttl - extension_ttl * 2 / 3)` (at once for a reentrant `:work_through` lock and for a series with one: the attempt does not extend it, its remaining ttl is unknown, `keep` gets `0` as the ttl), then each `extension_ttl / 3` (a constant interval: never derive the next tick from the `PTTL` of the reply: a nested `:extendable_work_through` raises the ttl for a moment and takes it back after the nested block, the postponed tick comes after the expiration). `extension_ttl` = `auto_extend_ttl || ttl`.
 - Extension semantics: "live `extension_ttl` from now", not "add": `EXTEND_WRITE_LOCK` (`HGET acq_id` owner check, `PEXPIRE GT`, returns `PTTL`), `EXTEND_READ_LOCK` (no write lock, live own reader (`TIME`), `ZADD XX GT`, `PEXPIRE NX`+`GT` of the registry and the reader data). Replies: `-3` = lost (`EXTEND_LOCK_LUA_LOST_LOCK_REPLY`, not a `PTTL` sentinel). A lost lock is never revived. Owner = `acq_id` only (like `release_lock_series`): `ts` of a reentrant result is not the `ts` of the lock; a late tick of a finished block can only extend the next lock of the same acquirer. Lua is not the acquirement path: mutual exclusion stays with `WATCH`/`MULTI`.
@@ -268,7 +268,7 @@ is client-wide: `Client` passes it to the acquirers, it is not a `lock` option),
 `config['default_lock_priority']` = `0`, see "Lock request priorities"), `rw_mode`
 (`:write` (default, exclusive) | `:read` (shared)), `identity`, `meta`, `detailed_acq_timeout_error`, `logger`, `log_lock_try`,
 `instrumenter`, `instrument`, log/instr sampling options, `log_sample_this`, `instr_sample_this`, `tracer`, `trace_lock_try`,
-trace sampling options, `trace_sample_this` (see "Tracing").
+trace sampling options, `trace_sample_this`, `trace_lock_names`, `trace_attributes` (see "Tracing").
 
 - `access_strategy`: `:queued` (FIFO, default) or `:random`.
 - `conflict_strategy` (same process re-acquires its own lock): `:wait_for_lock` (default),
@@ -541,13 +541,18 @@ The third observability port (`logic.md#16`, `visitors.md`): spans of the lock a
 sampled like logs and instrumentation; README "Tracing" lists every span, event and attribute.
 
 - Port (duck-typed, `RQL::tracerObj` = `_Traceable`): `start_span(name, attributes)` starts the span as the current one and returns
-  its handle (`nil`: not started), `add_event(span, name, attributes)` (thread-safe: the keeper thread adds events to the hold span),
-  `finish_span(span, attributes, error)` (final attributes, the error that leaves the span or `nil`, detach + finish).
+  its handle (`nil`: not started), `start_root_span(name, attributes, linked_spans)` starts a root span (a new trace, out of the
+  current context) linked to the given handles as the current one (the keeper ticks only), `add_event(span, name, attributes)`
+  (thread-safe: the keeper thread adds events to the hold span), `finish_span(span, attributes, error)` (final attributes, the error
+  that leaves the span or `nil`, detach + finish). Attribute Hashes are read-only for the tracer (`Hash[Symbol | String, untyped]`):
+  Symbol keys = the RQL attributes, String keys = the custom attributes of the user (`trace_attributes:`).
   Implementations: `Tracing::VoidTracer` (default: no spans, no sampling decisions: `should_trace?` is `false` for it),
   `Tracing::OpenTelemetry` (adapter, no gem dependency: the `opentelemetry-api` of the application, `sig/vendor/opentelemetry.rbs`;
   the `redis_queued_locks` tracer of the global provider with the gem version, kind `:internal`; `Context.attach` on start,
-  `detach` + `finish` in an `ensure` on finish; the handle is `OpenTelemetry::SpanHandle` (span + context token); attributes get the
-  `redis_queued_locks.` prefix, Symbols become Strings, `nil` is dropped, Strings that are not valid UTF-8 are `inspect`ed; the error:
+  `detach` + `finish` in an `ensure` on finish; the handle is `OpenTelemetry::SpanHandle` (span + context token); `start_root_span` =
+  `Tracer#start_root_span` with `Trace::Link`s to the span contexts of the handles; Symbol attribute names get the
+  `redis_queued_locks.` prefix, String names (custom) are recorded as is, Symbol values become Strings, `nil` is dropped (an Array with
+  a `nil` item too), Strings that are not valid UTF-8 are `inspect`ed; the error:
   `record_exception` + the error status; a non-recording span converts nothing). Config validation: `Tracing.valid_interface?`
   (positional arities; the OpenTelemetry adapter needs `::OpenTelemetry::Trace`), `valid_sampler?`.
 - Sampling: `Tracing.should_trace?(tracer, enabled, sample_this, percent, sampler)` once per operation (all spans of the operation or
@@ -577,6 +582,24 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   timeout that interrupts an attempt ends the attempt span without an error (`result: :interrupted`).
 - Attributes: the instrumentation payload keys (`lock_key`, `rw_mode`, `priority`, `acq_id`, ...) and the values of the payloads; the
   attribute Hashes are built after the guards (no allocation without a span), `Tracing::NO_ATTRIBUTES` for empty ones.
+- Custom attributes (`trace_attributes:`, all 14 traced `Client` methods, `nil` by default, no config: like `instrument:`): a Hash with
+  String keys merged into the start attributes of the root span of the operation only (`redis_queued_locks.lock`, `.lock_series`, the
+  span of a mutation operation; never the children, the events or the tick spans); validated always, traced or not
+  (`Tracing.validate_attributes!`: AcquireLock/LockSeries Step 0.1, the mutation modules before the span; Symbol keys would overwrite
+  the RQL attributes).
+- Lock names (`config['trace_lock_names']` / `trace_lock_names:` of the methods whose spans carry lock keys: `lock`, `lock!`,
+  `lock_series`, `lock_series!`, `unlock`, `unlock_read`, `extend_lock_ttl`): `:plain` (the keys), `:digest` (the first
+  `Tracing::LOCK_KEY_DIGEST_LENGTH` = 16 hex chars of the SHA-256 of the key, `digest` stdlib), `:hidden` (`nil`: dropped by the
+  adapter); `Tracing.lock_key_attribute`/`lock_keys_attribute` compute the traced keys once per operation and only when traced
+  (`trace_lock_key`/`trace_lock_keys` passed down to the attempt, the hold, the release and the lease: `Lease#trace_lock_key(index)`);
+  `failed_lock_key` of the series goes through the same mode; `Tracing.validate_lock_names!` always (Step 0.1 / before the span).
+- Keeper ticks (`config['lock_keeper.trace_ticks']`, client-wide, `false` by default, read by `LockKeeper#load_settings`): a tick with
+  a due lease that has a `trace_span` is a root span `redis_queued_locks.lock_keeper.tick` per distinct tracer of these leases
+  (`start_tick_spans`: `compare_by_identity` grouping), linked to their hold spans (one tick extends the locks of many blocks: it can
+  not be a child of one hold span), around the extension pipeline (its Redis spans are nested), finished in the reverse order
+  (`finish_tick_spans` in an `ensure`); attributes `leases`, `locks`; final `extended_locks`/`lost_locks` (the lost reply of the
+  scripts) or `error` (the class name of the pipeline error: an attribute, `finish_span` gets `nil`: the keeper retries). Disabled by
+  default: each tick is a trace (a long block = many traces).
 - Not traced: lock info queries, the swarm (known debt, like its logs), the argument validation.
 - Timing: spans are finished in the thread of the lock, the acquirement span after the obtaining and the hold span before the release
   (inside the hold): a synchronous span processor exports in the critical section (README recommends `BatchSpanProcessor`); the time of
@@ -612,7 +635,7 @@ acquirer/host ids with `inspect` (strings of different encodings can not be conc
 | `Acquirer::*` | One module per command; stateless `class << self` functions; uniform `{ ok:, result: }` returns (public API contract; swarm element internals use bare scalars/primitives) |
 | `AcquireLock` | Composition via `extend` mixins; optimistic concurrency (WATCH/MULTI; asymmetric WATCH for read/write locks) + Lua only for write TTL extension/decrease and the owner-checked operations of a lease (the release and the decrease, `LockKeeper` extensions: not the acquirement); strategy options (`access_strategy`, `conflict_strategy`, `rw_mode`) |
 | Log/Instr/Trace visitors | Visitor-style event hooks keep observability out of the algorithm; percent sampling via `sampling_happened?(percent)` |
-| `Logging` / `Instrument` / `Tracing` | Null Object defaults (`VoidLogger`, `VoidNotifier`, `VoidTracer`); Adapters (`instrument/active_support.rb`, `tracing/open_telemetry.rb` with its span handle); duck typing (`::Logger` API, `#notify(event, payload)`, `start_span`/`add_event`/`finish_span`) |
+| `Logging` / `Instrument` / `Tracing` | Null Object defaults (`VoidLogger`, `VoidNotifier`, `VoidTracer`); Adapters (`instrument/active_support.rb`, `tracing/open_telemetry.rb` with its span handle); duck typing (`::Logger` API, `#notify(event, payload)`, `start_span`/`start_root_span`/`add_event`/`finish_span`) |
 | `Config` | Declarative DSL: `setting(key, default)` and `validate(key) { }` registries; access as `config['a.b']`; runtime `Client#configure` |
 | `Swarm` | Template base classes `SwarmElement::Threaded` (Thread) and `SwarmElement::Isolated` (Ractor; commands/replies via a per-element pair of `Ractor::Port`s, termination via `Ractor#monitor`). `ProbeHosts < Threaded`; `FlushZombies < Isolated` with its own connection from `RedisClientBuilder` (plain, pooled or sentinel). `Supervisor` watchdog thread restarts dead elements. |
 | `Resource` | Single source of truth for key names and identity strings |
@@ -631,11 +654,11 @@ acquirer/host ids with `inspect` (strings of different encodings can not be conc
 | Strategies | `default_conflict_strategy` (`:wait_for_lock`), `default_access_strategy` (`:queued`), `default_lock_priority` (0, from -100 to 100 or a priority name), `lock_priorities` (priority names => Integer priorities) |
 | Batching | `lock_release_batch_size` (100), `clear_locks_of__lock_scan_size` / `__queue_scan_size` (300), `key_extraction_batch_size` (500) |
 | Lock index | `lock_index_enabled` (false; client-wide mode, config only), `lock_index_grace_period` (60_000 ms; also a `lock`/`lock!`/`lock_series`/`lock_series!`/`reindex_locks` option) |
-| Lock keeper | `lock_keeper.idle_timeout` (60_000 ms), `lock_keeper.min_idle_wake_up_interval` (100 ms), `lock_keeper.extension_retry_ratio` (3), `lock_keeper.extension_batching_ratio` (10), `lock_keeper.schedule_slot` (10 ms), `lock_keeper.fiber_interruption_timeout` (1_000 ms), `lock_keeper.fiber_interruption_wait_step` (0.001 s): read when the keeper thread starts (see "Lock auto extension") |
+| Lock keeper | `lock_keeper.idle_timeout` (60_000 ms), `lock_keeper.min_idle_wake_up_interval` (100 ms), `lock_keeper.extension_retry_ratio` (3), `lock_keeper.extension_batching_ratio` (10), `lock_keeper.schedule_slot` (10 ms), `lock_keeper.fiber_interruption_timeout` (1_000 ms), `lock_keeper.fiber_interruption_wait_step` (0.001 s), `lock_keeper.trace_ticks` (false, see "Tracing"): read when the keeper thread starts (see "Lock auto extension") |
 | Identity | `uniq_identifier` (lambda → `Resource.calc_uniq_identity`) |
 | Logging | `logger` (VoidLogger), `log_lock_try`, `log_sampling_enabled`, `log_sampling_percent` (15), `log_sampler` |
 | Instrumentation | `instrumenter` (VoidNotifier), `instr_sampling_enabled`, `instr_sampling_percent` (15), `instr_sampler` |
-| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`) |
+| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`), `trace_lock_names` (`:plain`, `:digest`, `:hidden`) |
 | Errors | `detailed_acq_timeout_error` (false) |
 | Swarm | `swarm.auto_swarm` (false), `swarm.supervisor.liveness_probing_period` (2 s), `swarm.probe_hosts.*` (enabled, `probe_period` 2 s, `redis_config.*`), `swarm.flush_zombies.*` (enabled, `zombie_ttl` 15000 ms, scan sizes 500, `zombie_flush_period` 10, `redis_config.*`) |
 

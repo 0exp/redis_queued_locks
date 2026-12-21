@@ -146,6 +146,10 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #   See `AcquireLock.acquire_lock`.
     # @option trace_sample_this [Boolean]
     #   See `AcquireLock.acquire_lock`.
+    # @option trace_lock_names [Symbol]
+    #   See `AcquireLock.acquire_lock` (the lock keys of the series).
+    # @option trace_attributes [Hash<String,Any>,NilClass]
+    #   Custom attributes of the `redis_queued_locks.lock_series` span (String keys).
     # @yield A block of code that should be executed under all obtained locks.
     # @yieldparam lease [RedisQueuedLocks::LockKeeper::LockLease]
     #   The lease of an auto extended series (a block with arguments): see `Client#lock_series`.
@@ -208,6 +212,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
       trace_sampling_percent:,
       trace_sampler:,
       trace_sample_this:,
+      trace_lock_names:,
+      trace_attributes:,
       &block
     )
       # Step 0: Prevent argument type incompatabilities (the same checks as in
@@ -333,6 +339,10 @@ module RedisQueuedLocks::Acquirer::LockSeries
         )
       end
 
+      # Step 0.1: (tracing) prevent :trace_lock_names and :trace_attributes incompatibilities
+      RedisQueuedLocks::Tracing.validate_lock_names!(trace_lock_names)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
+
       # Step 0.2: prevent :meta incompatabiltiies (structure)
       #   - Symbol keys are written to the lock data as Strings (`Symbol#name`, as redis-client
       #     does it) and would overwrite the reserved lock data fields too;
@@ -423,6 +433,9 @@ module RedisQueuedLocks::Acquirer::LockSeries
         trace_sampling_percent,
         trace_sampler
       )
+      # NOTE: (tracing) the lock keys of the span attributes (`trace_lock_names`): computed once
+      trace_lock_keys =
+        RedisQueuedLocks::Tracing.lock_keys_attribute(lock_keys, trace_lock_names) if trace_sampled
 
       # Step X: intermediate result observer
       acq_process = {
@@ -454,9 +467,9 @@ module RedisQueuedLocks::Acquirer::LockSeries
       # NOTE: (tracing) the span of the `lock_series` invocation: finished by the method-level
       #   `ensure`;
       lock_span = TraceVisitor.start_lock_series(
-        tracer, trace_sampled, lock_keys, rw_mode, priority, ttl, queue_ttl, timeout, retry_count,
-        fail_fast, access_strategy, conflict_strategy, timed, auto_extend, acquirer_id, host_id,
-        lock_index_enabled
+        tracer, trace_sampled, trace_lock_keys, rw_mode, priority, ttl, queue_ttl, timeout,
+        retry_count, fail_fast, access_strategy, conflict_strategy, timed, auto_extend, acquirer_id,
+        host_id, lock_index_enabled, trace_attributes
       )
 
       LogVisitor.start_lock_series_obtaining(
@@ -473,8 +486,9 @@ module RedisQueuedLocks::Acquirer::LockSeries
       acq_start_time = clock_gettime
       # NOTE: (tracing) the span of the acquirement: finished right after the obtaining (Step 3.a),
       #   after the failure (Step 3.b) or by the method-level `ensure` (an error);
-      acq_span =
-        TraceVisitor.start_lock_series_acquirement(tracer, lock_span, lock_keys, rw_mode, priority)
+      acq_span = TraceVisitor.start_lock_series_acquirement(
+        tracer, lock_span, trace_lock_keys, rw_mode, priority
+      )
 
       begin
         begin
@@ -500,7 +514,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
                   queue_ttl, acquirer_id, host_id, access_strategy, rw_mode, priority
                 )
                 TraceVisitor.dead_score_reached__reset_series_position(
-                  tracer, acq_span, lock_keys, priority
+                  tracer, acq_span, trace_lock_keys, priority
                 )
               end
 
@@ -509,7 +523,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
               # NOTE: (tracing) the span of the attempt (`trace_lock_try`): an attempt interrupted
               #   by the acquirement timeout is not an error of the attempt;
               try_span = TraceVisitor.start_lock_series_try(
-                tracer, acq_span, trace_lock_try, lock_keys,
+                tracer, acq_span, trace_lock_try, trace_lock_keys,
                 acq_process[:tries], acq_process[:reentrant_retries]
               )
               # @type var attempt: TryToLockSeries::attemptResult
@@ -545,14 +559,17 @@ module RedisQueuedLocks::Acquirer::LockSeries
                   log_sampled,
                   tracer,
                   try_span || acq_span, # NOTE: (tracing) the span of the attempt events
-                  trace_lock_try
+                  trace_lock_try,
+                  trace_lock_keys
                 )
                 try_result = attempt
               rescue ::StandardError, ::Timeout::ExitException => error
                 try_error = error
                 raise
               ensure
-                TraceVisitor.finish_lock_series_try(tracer, try_span, try_result, try_error)
+                TraceVisitor.finish_lock_series_try(
+                  tracer, try_span, try_result, trace_lock_names, try_error
+                )
               end
               acq_end_time = clock_gettime
               acq_time = ((acq_end_time - acq_start_time) / 1_000.0).ceil(2)
@@ -590,7 +607,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
                     priority, ttl, acquirer_id, host_id, ready_ts, acq_time, instrument
                   )
                   TraceVisitor.lock_series_intermediate_lock_obtained(
-                    tracer, acq_span, lock_keys[lock_index], lock_keys
+                    tracer, acq_span, trace_lock_keys ? trace_lock_keys[lock_index] : nil,
+                    trace_lock_keys
                   )
                 end
               end
@@ -601,15 +619,16 @@ module RedisQueuedLocks::Acquirer::LockSeries
                  acq_process[:reentrant_retries] < MAX_REENTRANT_EXTENSION_RETRIES
                 acq_process[:reentrant_retries] += 1
                 TraceVisitor.reentrant_lock_is_changed(
-                  tracer, acq_span, lock_keys, acq_process[:reentrant_retries]
+                  tracer, acq_span, trace_lock_keys, acq_process[:reentrant_retries]
                 )
                 next
               end
 
               unless attempt[:ok]
                 TraceVisitor.lock_try_failed(
-                  tracer, acq_span, lock_keys, acq_process[:tries], acq_process[:reentrant_retries],
-                  attempt[:result], attempt[:lock_name]
+                  tracer, acq_span, trace_lock_keys, acq_process[:tries],
+                  acq_process[:reentrant_retries], attempt[:result], attempt[:lock_name],
+                  trace_lock_names
                 )
 
                 # Step 2.2: failed to acquire. anylize each case and act in accordance
@@ -644,7 +663,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
           # NOTE: the acquirement time limit is reached: it is a failed acquirement (see Step 3.b)
           #   (the timeout can come right after the obtaining: `acq_process[:acquired]` decides);
           unless acq_process[:acquired]
-            TraceVisitor.lock_acquirement_timeout(tracer, acq_span, lock_keys, timeout)
+            TraceVisitor.lock_acquirement_timeout(tracer, acq_span, trace_lock_keys, timeout)
           end
         end
 
@@ -702,7 +721,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
           #   it), finished after the lease is forgotten (see `ensure`);
           if block_given?
             hold_span = TraceVisitor.start_lock_series_hold(
-              tracer, lock_span, lock_keys, rw_mode, timed, auto_extend,
+              tracer, lock_span, trace_lock_keys, rw_mode, timed, auto_extend,
               max_hold_time_during_auto_extend
             )
           end
@@ -736,7 +755,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
               instr_sampled,
               instrument,
               tracer,
-              hold_span
+              hold_span,
+              trace_lock_keys
             )
             lock_lease = series_lease
             # NOTE: the block of code gets the lease of the series when it takes an argument;
@@ -759,7 +779,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
         if !acq_process[:acquired]
           # Step 3.b.X: the series is not obtained (a failure or an interruption of any kind)
           dequeue_span = TraceVisitor.start_lock_series_dequeue(
-            tracer, acq_span, lock_keys, rw_mode, acq_process[:lock_processes] != nil
+            tracer, acq_span, trace_lock_keys, rw_mode, acq_process[:lock_processes] != nil
           )
           dequeue_error = nil #: ::Exception?
           begin
@@ -792,7 +812,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
           decreased_ttl = ttl - spent_time - RedisQueuedLocks::Resource::REDIS_TIMESHIFT_ERROR
 
           release_span =
-            TraceVisitor.start_lock_series_release(tracer, lock_span, lock_keys, rw_mode)
+            TraceVisitor.start_lock_series_release(tracer, lock_span, trace_lock_keys, rw_mode)
           release_error = nil #: ::Exception?
           begin
             complete_lock_series_release(
@@ -951,8 +971,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
         end
         TraceVisitor.finish_lock_series(
           tracer, lock_span, acq_process[:acquired], acq_process[:result],
-          acq_process[:failed_lock_name], acq_process[:tries], acq_process[:acq_time],
-          acq_process[:hold_time], trace_error
+          acq_process[:failed_lock_name], trace_lock_names, acq_process[:tries],
+          acq_process[:acq_time], acq_process[:hold_time], trace_error
         )
       end
       # steep:ignore:end

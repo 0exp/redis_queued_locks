@@ -220,11 +220,13 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
   #   applied by Redis without the reply, see `AcquireLock.acquire_lock`) and drops it at its start.
   # @param log_sampled [Boolean]
   # @param instr_sampled [Boolean]
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass]
   #   The span of the attempt (`trace_lock_try`) or of the acquirement (`nil`: not traced): the
   #   span of the attempt events (see `TryToLock::TraceVisitor`).
   # @param trace_lock_try [Boolean]
+  # @param trace_lock_key [String,NilClass]
+  #   The lock key of the span attributes (`trace_lock_names`, `nil`: hidden or not traced).
   # @return [Hash<Symbol,Any>] Format: { ok: true/false, result: Symbol|Hash<Symbol,Any> }
   #
   # @api private
@@ -260,7 +262,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     instr_sampled,
     tracer,
     trace_span,
-    trace_lock_try
+    trace_lock_try,
+    trace_lock_key
   )
     # Step X: the obtaining transaction of the previous attempt is not sent anymore
     acq_process[:lock_obtaining_sent] = false
@@ -317,7 +320,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
           rconn, logger, log_sampled, log_lock_try, lock_key, rw_mode, lock_readers_key,
           request_queue, opposite_request_queue, lock_name, acquirer_id, host_id,
           acquirer_position, priority, acquirer_dead_score, queue_ttl, lock_index_enabled,
-          lock_index_grace_period, fail_fast, access_strategy, tracer, trace_span, trace_lock_try
+          lock_index_grace_period, fail_fast, access_strategy, tracer, trace_span, trace_lock_try,
+          trace_lock_key
         )
         next nil if inter_result
       end
@@ -527,7 +531,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
               logger, log_sampled, log_lock_try, lock_key, queue_ttl, acquirer_id, host_id,
               access_strategy, rw_mode, dropped_requests
             )
-            TraceVisitor.dead_requests_dropped(tracer, trace_span, lock_key, dropped_requests)
+            TraceVisitor.dead_requests_dropped(
+              tracer, trace_span, trace_lock_key, dropped_requests
+            )
           end
           waiting_acquirer = waiting_request ? waiting_request[0] : nil
           # NOTE: the priority of the first request is decoded for logs only
@@ -559,7 +565,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
               waiting_acquirer, waiting_priority, opposite_waiting_request, current_lock_obtainer
             )
             TraceVisitor.lock_obstacle(
-              tracer, trace_span, trace_lock_try, lock_key, obstacle, waiting_request,
+              tracer, trace_span, trace_lock_try, trace_lock_key, obstacle, waiting_request,
               opposite_waiting_request, current_lock_obtainer
             )
             inter_result = obstacle
@@ -1855,9 +1861,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
   # @param lock_index_grace_period [Integer] In milliseconds.
   # @param fail_fast [Boolean]
   # @param access_strategy [Symbol]
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass] See `try_to_lock`.
   # @param trace_lock_try [Boolean]
+  # @param trace_lock_key [String,NilClass] See `try_to_lock`.
   # @return [Symbol,NilClass] The failure result of the attempt or `nil` (continue the attempt).
   #
   # @api private
@@ -1887,7 +1894,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     access_strategy,
     tracer,
     trace_span,
-    trace_lock_try
+    trace_lock_try,
+    trace_lock_key
   )
     read_mode = (rw_mode == :read)
     # NOTE: the same pipeline layout and the same reply reading as in Step 0.1 of the attempt
@@ -1949,7 +1957,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
           logger, log_sampled, log_lock_try, lock_key, queue_ttl, acquirer_id, host_id,
           access_strategy, rw_mode, dropped_requests
         )
-        TraceVisitor.dead_requests_dropped(tracer, trace_span, lock_key, dropped_requests)
+        TraceVisitor.dead_requests_dropped(tracer, trace_span, trace_lock_key, dropped_requests)
       end
       return nil
     end
@@ -1972,7 +1980,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
         logger, log_sampled, log_lock_try, lock_key, queue_ttl, acquirer_id, host_id,
         access_strategy, rw_mode, dropped_requests
       )
-      TraceVisitor.dead_requests_dropped(tracer, trace_span, lock_key, dropped_requests)
+      TraceVisitor.dead_requests_dropped(tracer, trace_span, trace_lock_key, dropped_requests)
     end
     LogVisitor.get_first_from_queue(
       logger, log_sampled, log_lock_try, lock_key,
@@ -1985,7 +1993,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
       waiting_acquirer, waiting_priority, opposite_waiting_request, current_lock_obtainer
     )
     TraceVisitor.lock_obstacle(
-      tracer, trace_span, trace_lock_try, lock_key, obstacle, waiting_request,
+      tracer, trace_span, trace_lock_try, trace_lock_key, obstacle, waiting_request,
       opposite_waiting_request, current_lock_obtainer
     )
     obstacle

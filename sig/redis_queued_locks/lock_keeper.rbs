@@ -19,6 +19,7 @@ module RedisQueuedLocks
     attr_reader schedule_slot: Integer
     attr_reader fiber_interruption_timeout: Integer
     attr_reader fiber_interruption_wait_step: Float | Integer
+    attr_reader trace_ticks: bool
 
     @leases: Hash[Lease, bool]
     @buckets: Hash[Integer, Hash[Lease, bool]]
@@ -53,7 +54,8 @@ module RedisQueuedLocks
       bool instr_sampled,
       untyped? instrument,
       RQL::tracerObj tracer,
-      untyped? trace_span
+      untyped? trace_span,
+      Array[String]? trace_lock_keys
     ) -> Lease
 
     def interrupt_timed_block: (Lease lease) -> void
@@ -73,6 +75,18 @@ module RedisQueuedLocks
     def schedule: (Lease lease) -> void
     def unschedule: (Lease lease) -> void
     def extend_locks: (RedisClient redis, Array[Lease] due_leases) -> void
+
+    # NOTE: (tracing) `[tracer, span, lease positions]` per tracer of the traced leases of a tick
+    type tickSpan = [RQL::tracerObj, untyped?, Array[Integer]]
+
+    def start_tick_spans: (Array[Lease] leases, Array[Array[Integer]] lock_indexes) -> Array[tickSpan]
+
+    def finish_tick_spans: (
+      Array[tickSpan] tick_spans,
+      Array[Array[Integer]] lock_indexes,
+      Array[Integer]? replies,
+      ::StandardError? error
+    ) -> void
 
     def process_extension_replies: (
       Array[Lease] leases,

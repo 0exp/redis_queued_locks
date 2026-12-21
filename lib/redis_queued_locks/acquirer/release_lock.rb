@@ -76,7 +76,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLock
     #   - marks the method that everything should be instrumneted
     #     despite the enabled instrumentation sampling;
     #   - makes sense when instrumentation sampling is enabled;
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     #   - the tracer of the span of the operation with the data of its instrumentation event
     #     (`redis_queued_locks.explicit_lock_release`, see `RedisQueuedLocks::Tracing`);
     # @param trace_sampling_enabled [Boolean]
@@ -87,6 +87,11 @@ module RedisQueuedLocks::Acquirer::ReleaseLock
     #   - the sampler that decides should be RQL case traced or not;
     # @param trace_sample_this [Boolean]
     #   - marks the method that everything should be traced despite the enabled trace sampling;
+    # @param trace_lock_names [Symbol]
+    #   - the lock keys in the span attributes: `:plain`, `:digest` or `:hidden`
+    #     (see `RedisQueuedLocks::Tracing.lock_key_attribute`);
+    # @param trace_attributes [Hash<String,Any>,NilClass]
+    #   - custom attributes of the span of the operation (String keys);
     # @return [Hash<Symbol,Boolean<Hash<Symbol,Numeric|String|Symbol>>]
     #   Format: { ok: true/false, result: Hash<Symbol,Numeric|String|Symbol> }
     #
@@ -113,12 +118,18 @@ module RedisQueuedLocks::Acquirer::ReleaseLock
       trace_sampling_enabled,
       trace_sampling_percent,
       trace_sampler,
-      trace_sample_this
+      trace_sample_this,
+      trace_lock_names,
+      trace_attributes
     )
       lock_key = RedisQueuedLocks::Resource.prepare_lock_key(lock_name)
       lock_key_queue = RedisQueuedLocks::Resource.prepare_lock_queue(lock_name)
       read_lock_key_queue = RedisQueuedLocks::Resource.prepare_read_lock_queue(lock_name)
       lock_readers_key = RedisQueuedLocks::Resource.prepare_lock_readers(lock_name)
+
+      # NOTE: (tracing) the custom attributes have String keys (the attributes of RQL: Symbols)
+      RedisQueuedLocks::Tracing.validate_lock_names!(trace_lock_names)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
 
       # NOTE: (tracing) the span of the whole operation (the data of its instrumentation event):
       #   started before the work, finished after the work (with the error that leaves it);
@@ -126,9 +137,13 @@ module RedisQueuedLocks::Acquirer::ReleaseLock
         tracer, trace_sampling_enabled, trace_sample_this, trace_sampling_percent, trace_sampler
       )
       trace_span = run_non_critical do
-        tracer.start_span('redis_queued_locks.explicit_lock_release', {
-          lock_key:, lock_key_queue:
-        })
+        attributes = {
+          lock_key: RedisQueuedLocks::Tracing.lock_key_attribute(lock_key, trace_lock_names),
+          lock_key_queue:
+            RedisQueuedLocks::Tracing.lock_key_attribute(lock_key_queue, trace_lock_names)
+        } #: Hash[Symbol | String, untyped]
+        attributes.merge!(trace_attributes) if trace_attributes
+        tracer.start_span('redis_queued_locks.explicit_lock_release', attributes)
       end if trace_sampled
       # @type var trace_error: ::Exception?
       trace_error = nil

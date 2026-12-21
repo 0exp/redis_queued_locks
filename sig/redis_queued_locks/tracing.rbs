@@ -9,6 +9,7 @@ module RedisQueuedLocks
     type samplerObj = Object & _Sampler
 
     NO_ATTRIBUTES: Hash[Symbol, untyped]
+    LOCK_KEY_DIGEST_LENGTH: Integer
 
     def self.should_trace?: (
       RQL::tracerObj tracer,
@@ -17,6 +18,10 @@ module RedisQueuedLocks
       Integer trace_sampling_percent,
       samplerObj trace_sampler
     ) -> bool
+    def self.lock_key_attribute: (String lock_key, RQL::traceLockNames trace_lock_names) -> String?
+    def self.lock_keys_attribute: (Array[String] lock_keys, RQL::traceLockNames trace_lock_names) -> Array[String]?
+    def self.validate_lock_names!: (Symbol trace_lock_names) -> void
+    def self.validate_attributes!: (untyped trace_attributes) -> void
     def self.valid_sampler?: (untyped sampler) -> bool
     def self.valid_interface?: (untyped tracer) -> bool
 

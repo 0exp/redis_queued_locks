@@ -18,9 +18,9 @@
 module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
   # rubocop:disable Metrics/ClassLength
   class << self
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param trace_sampled [Boolean]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param rw_mode [Symbol] The requested mode.
     # @param priority [Integer] The lock request priority.
     # @param ttl [Integer]
@@ -35,6 +35,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
     # @param acq_id [String]
     # @param hst_id [String]
     # @param lock_index_enabled [Boolean]
+    # @param trace_attributes [Hash<String,Any>,NilClass] The custom attributes of the span.
     # @return [Any,NilClass] The span of the tracer (`nil`: not started).
     #
     # @api private
@@ -56,17 +57,20 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       auto_extend,
       acq_id,
       hst_id,
-      lock_index_enabled
+      lock_index_enabled,
+      trace_attributes
     )
       return nil unless trace_sampled
-      tracer.start_span('redis_queued_locks.lock', {
+      attributes = {
         lock_key:, rw_mode:, priority:, ttl:, queue_ttl:, timeout:, retry_count:, fail_fast:,
         access_strategy:, conflict_strategy:, timed:, auto_extend:, acq_id:, hst_id:,
         lock_index_enabled:
-      }) rescue nil
+      } #: Hash[Symbol | String, untyped]
+      attributes.merge!(trace_attributes) if trace_attributes
+      tracer.start_span('redis_queued_locks.lock', attributes) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param acquired [Boolean]
     # @param result [Hash<Symbol,Any>,Symbol,NilClass]
@@ -96,9 +100,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }, error) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param lock_span [Any,NilClass]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param rw_mode [Symbol]
     # @param priority [Integer]
     # @return [Any,NilClass] The span of the tracer (`nil`: not started).
@@ -112,7 +116,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param acquired [Boolean]
     # @param result [Hash<Symbol,Any>,Symbol,NilClass] See `finish_lock`.
@@ -138,10 +142,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       tracer.finish_span(span, { acquired:, result: reported_result, tries: }, error) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param acq_span [Any,NilClass]
     # @param trace_lock_try [Boolean]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param tries [Integer] The failed attempts (`acq_process[:tries]`).
     # @param reentrant_retries [Integer]
     #   The repeated reentrant attempts (`acq_process[:reentrant_retries]`): the number of the
@@ -157,7 +161,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param result [Hash<Symbol,Any>,Symbol,NilClass]
     #   The result of the attempt: the data of the obtained lock (its process is reported) or the
@@ -179,9 +183,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       tracer.finish_span(span, { result: reported_result }, error) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the acquirement.
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param priority [Integer]
     # @return [void]
     #
@@ -194,9 +198,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the acquirement.
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param tries [Integer] See `start_lock_try`.
     # @param reentrant_retries [Integer] See `start_lock_try`.
     # @param result [Symbol] The failure result of the attempt (the obstacle).
@@ -211,9 +215,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the acquirement.
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param reentrant_retries [Integer]
     # @return [void]
     #
@@ -226,9 +230,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the acquirement.
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param timeout [Integer,NilClass] In seconds.
     # @return [void]
     #
@@ -239,9 +243,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       tracer.add_event(span, 'lock_acquirement_timeout', { lock_key:, timeout: }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param acq_span [Any,NilClass]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param rw_mode [Symbol]
     # @param unconfirmed_lock [Boolean]
     #   The lock of an interrupted obtaining transaction is released too (see
@@ -257,7 +261,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param error [Exception,NilClass]
     # @return [void]

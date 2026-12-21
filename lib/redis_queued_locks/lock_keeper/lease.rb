@@ -169,7 +169,7 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @since 1.24.0
   attr_reader :instrument
 
-  # @return [#start_span,#add_event,#finish_span]
+  # @return [#start_span,#start_root_span,#add_event,#finish_span]
   #
   # @api private
   # @since 2.2.0
@@ -182,6 +182,15 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @api private
   # @since 2.2.0
   attr_reader :trace_span
+
+  # The lock keys of the span attributes (`trace_lock_names`, `nil`: hidden or not traced), in the
+  # order of `#lock_keys`.
+  #
+  # @return [Array<String>,NilClass]
+  #
+  # @api private
+  # @since 2.2.0
+  attr_reader :trace_lock_keys
 
   # The number of the extensions of the locks by the keeper ticks (counted for the traced blocks of
   # code only: see `#count_auto_extension`).
@@ -213,8 +222,10 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @param instrumenter [#notify]
   # @param instr_sampled [Boolean]
   # @param instrument [NilClass,Any]
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass] The span of the block of code (`nil`: not traced).
+  # @param trace_lock_keys [Array<String>,NilClass]
+  #   The lock keys of the span attributes (`nil`: hidden or not traced).
   # @return [void]
   #
   # @api private
@@ -241,7 +252,8 @@ class RedisQueuedLocks::LockKeeper::Lease
     instr_sampled,
     instrument,
     tracer,
-    trace_span
+    trace_span,
+    trace_lock_keys
   )
     @lock_keys = lock_keys
     @lock_readers_keys = lock_readers_keys
@@ -270,6 +282,7 @@ class RedisQueuedLocks::LockKeeper::Lease
     @instrument = instrument
     @tracer = tracer
     @trace_span = trace_span
+    @trace_lock_keys = trace_lock_keys
     @auto_extensions = 0
     @lost_locks = Array.new(lock_keys.size, false)
     @lost = false
@@ -461,6 +474,16 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @since 2.2.0
   def count_auto_extension
     @auto_extensions += 1
+  end
+
+  # @param lock_index [Integer]
+  # @return [String,NilClass] The lock key of the span attributes (`nil`: hidden or not traced).
+  #
+  # @api private
+  # @since 2.2.0
+  def trace_lock_key(lock_index)
+    trace_lock_keys = @trace_lock_keys
+    trace_lock_keys ? trace_lock_keys[lock_index] : nil
   end
 
   # @param time [Integer]

@@ -13,9 +13,9 @@
 # @since 2.2.0
 module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock::TraceVisitor
   class << self
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the attempt or of the acquirement.
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param dropped_requests [Array<Array<String,Integer>>]
     #   The acquirer and the priority of each dropped lock request.
     # @return [void]
@@ -31,10 +31,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass] The span of the attempt.
     # @param trace_lock_try [Boolean]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param obstacle [Symbol] See `TryToLock#lock_obstacle`.
     # @param waiting_request [Array<String,Float>,NilClass]
     #   The first request of the queue of the requested mode (the acquirer and the position).

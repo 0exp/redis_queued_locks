@@ -4,4 +4,5 @@ dependencies:
   - securerandom
   - logger
   - monitor
+  - digest
   - json # NOTE: used by the runtime type checking only, not by the library code

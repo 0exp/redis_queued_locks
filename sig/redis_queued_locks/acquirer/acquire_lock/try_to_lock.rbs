@@ -63,7 +63,8 @@ module RedisQueuedLocks
           bool instr_sampled,
           RQL::tracerObj tracer,
           untyped? trace_span,
-          bool trace_lock_try
+          bool trace_lock_try,
+          String? trace_lock_key
         ) -> { ok: bool, result: Symbol|Hash[Symbol,untyped] }
 
         private
@@ -305,7 +306,8 @@ module RedisQueuedLocks
           RQL::accessStrategy access_strategy,
           RQL::tracerObj tracer,
           untyped? trace_span,
-          bool trace_lock_try
+          bool trace_lock_try,
+          String? trace_lock_key
         ) -> (lockObstacle | :fail_fast_no_try)?
       end
     end

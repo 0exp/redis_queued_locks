@@ -8,7 +8,7 @@ module RedisQueuedLocks
           def self.dead_requests_dropped: (
             RQL::tracerObj tracer,
             untyped? span,
-            String lock_key,
+            String? lock_key,
             Array[[String, Integer]] dropped_requests
           ) -> void
 
@@ -16,7 +16,7 @@ module RedisQueuedLocks
             RQL::tracerObj tracer,
             untyped? span,
             bool trace_lock_try,
-            String lock_key,
+            String? lock_key,
             Symbol obstacle,
             [String, Float]? waiting_request,
             [String, Float]? opposite_waiting_request,

@@ -188,6 +188,15 @@ class RedisQueuedLocks::LockKeeper
   # @since 1.24.0
   attr_reader :fiber_interruption_wait_step
 
+  # Each tick that extends traced locks is a root span (`config['lock_keeper.trace_ticks']`, see
+  # `#start_tick_spans`).
+  #
+  # @return [Boolean]
+  #
+  # @api private
+  # @since 2.2.0
+  attr_reader :trace_ticks
+
   # @param rql_client [RedisQueuedLocks::Client]
   #   The client of the keeper (its connection and its config).
   # @return [void]
@@ -250,9 +259,11 @@ class RedisQueuedLocks::LockKeeper
   # @param instrumenter [#notify]
   # @param instr_sampled [Boolean]
   # @param instrument [NilClass,Any]
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass]
   #   The span of the block of code (`nil`: not traced): the keeper reports its events to it.
+  # @param trace_lock_keys [Array<String>,NilClass]
+  #   The lock keys of the span attributes (`trace_lock_names`, `nil`: hidden or not traced).
   # @return [RedisQueuedLocks::LockKeeper::Lease]
   #
   # @api private
@@ -279,7 +290,8 @@ class RedisQueuedLocks::LockKeeper
     instr_sampled,
     instrument,
     tracer,
-    trace_span
+    trace_span,
+    trace_lock_keys
   )
     lease = Lease.new(
       lock_keys,
@@ -301,7 +313,8 @@ class RedisQueuedLocks::LockKeeper
       instr_sampled,
       instrument,
       tracer,
-      trace_span
+      trace_span,
+      trace_lock_keys
     )
 
     sync.synchronize do
@@ -681,6 +694,8 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
+  # rubocop:disable Metrics/MethodLength
   def extend_locks(redis, due_leases)
     # NOTE: the time before the commands: all deadlines are counted from an earlier moment;
     time = monotonic_time
@@ -693,26 +708,109 @@ class RedisQueuedLocks::LockKeeper
     # NOTE: the locks that are not lost yet: the thread of a block of code can lose a lock during
     #   the tick (`#hold_for`), so the replies are read by these indexes;
     lock_indexes = leases.map { |lease| extended_lock_indexes(lease) }
+    # NOTE: (tracing) the root spans of the tick (`trace_ticks`): the tick is traced when it
+    #   extends the locks of a traced block of code (the sampling of its acquirement);
+    tick_spans =
+      (trace_ticks && leases.any?(&:trace_span)) ? start_tick_spans(leases, lock_indexes) : nil
+    replies = nil #: Array[Integer]?
+    tick_error = nil #: ::StandardError?
 
     begin
-      # NOTE: (pipeline layout) one reply per lock of `lock_indexes`, in the order of the leases;
-      # @type var replies: Array[Integer]
-      replies = redis.pipelined do |pipeline|
-        leases.each_with_index do |lease, lease_position|
-          pipeline_lease_extension(pipeline, lease, lock_indexes[lease_position], time)
-        end
+      begin
+        # NOTE: (pipeline layout) one reply per lock of `lock_indexes`, in the order of the leases;
+        replies = redis.pipelined do |pipeline|
+          leases.each_with_index do |lease, lease_position|
+            pipeline_lease_extension(pipeline, lease, lock_indexes[lease_position], time)
+          end
+        end #: Array[Integer]
+      rescue ::StandardError => error
+        # NOTE: the lock can still live: the next try comes sooner, a lost lock is found by it; the
+        #   blocks of code that are completed during the tick have nothing to report;
+        tick_error = error
+        kept_leases = sync.synchronize { leases.select { |lease| @leases.key?(lease) } }
+        kept_leases.each { |lease| report_failed_extension(lease, time, error) }
       end
-    rescue ::StandardError => error
-      # NOTE: the lock can still live: the next try comes sooner, a lost lock is found by it; the
-      #   blocks of code that are completed during the tick have nothing to report;
-      kept_leases = sync.synchronize { leases.select { |lease| @leases.key?(lease) } }
-      kept_leases.each { |lease| report_failed_extension(lease, time, error) }
-      reschedule(leases)
-      return
+
+      process_extension_replies(leases, lock_indexes, replies, time) if replies
+    ensure
+      finish_tick_spans(tick_spans, lock_indexes, replies, tick_error) if tick_spans
+    end
+    reschedule(leases)
+  end
+  # rubocop:enable Metrics/MethodLength
+
+  # (tracing) The root spans of a tick (`redis_queued_locks.lock_keeper.tick`): one span per tracer
+  # of the traced leases (a span of a tracer can be linked to the spans of this tracer only), linked
+  # to the hold spans of its leases; a span is the current one while the tick works (the commands
+  # of the Redis instrumentation are nested in it), the spans are finished in the reverse order of
+  # their start (see `#finish_tick_spans`).
+  #
+  # @param leases [Array<RedisQueuedLocks::LockKeeper::Lease>] The leases of the tick.
+  # @param lock_indexes [Array<Array<Integer>>] The extended locks of each lease.
+  # @return [Array<Array<Any>>]
+  #   The span of each tracer: `[tracer, span, lease positions]` (a span is `nil` when the tracer
+  #   has not started it).
+  #
+  # @api private
+  # @since 2.2.0
+  def start_tick_spans(leases, lock_indexes)
+    lease_positions = {} #: Hash[RedisQueuedLocks::tracerObj, Array[Integer]]
+    lease_positions.compare_by_identity
+    leases.each_with_index do |lease, lease_position|
+      next unless lease.trace_span
+
+      (lease_positions[lease.tracer] ||= []) << lease_position
     end
 
-    process_extension_replies(leases, lock_indexes, replies, time)
-    reschedule(leases)
+    lease_positions.map do |tracer, positions|
+      tick_span = TraceVisitor.start_lock_keeper_tick(
+        tracer,
+        positions.map { |lease_position| leases[lease_position].trace_span },
+        positions.size,
+        positions.sum { |lease_position| lock_indexes[lease_position].size }
+      )
+      [tracer, tick_span, positions]
+    end
+  end
+
+  # (tracing) Finishes the spans of a tick (`#start_tick_spans`) in the reverse order of their
+  # start: the locks extended by the tick and the locks that are not held anymore (the replies of
+  # the extensions), or the error of the tick (the error does not leave RQL: an attribute).
+  #
+  # @param tick_spans [Array<Array<Any>>] See `#start_tick_spans`.
+  # @param lock_indexes [Array<Array<Integer>>] The extended locks of each lease.
+  # @param replies [Array<Integer>,NilClass] See the pipeline layout of `#extend_locks`.
+  # @param error [StandardError,NilClass]
+  # @return [void]
+  #
+  # @api private
+  # @since 2.2.0
+  def finish_tick_spans(tick_spans, lock_indexes, replies, error)
+    # NOTE: the position of the first reply of each lease (one reply per extended lock)
+    reply_offset = 0
+    reply_offsets = lock_indexes.map do |indexes|
+      lease_offset = reply_offset
+      reply_offset += indexes.size
+      lease_offset
+    end
+
+    tick_spans.reverse_each do |tracer, tick_span, positions|
+      extended_locks = 0
+      lost_locks = 0
+      if replies
+        positions.each do |lease_position|
+          reply_position = reply_offsets[lease_position]
+          lock_indexes[lease_position].size.times do |lock_number|
+            if replies[reply_position + lock_number] == EXTEND_LOCK_LUA_LOST_LOCK_REPLY
+              lost_locks += 1
+            else
+              extended_locks += 1
+            end
+          end
+        end
+      end
+      TraceVisitor.finish_lock_keeper_tick(tracer, tick_span, extended_locks, lost_locks, error)
+    end
   end
 
   # @param leases [Array<RedisQueuedLocks::LockKeeper::Lease>]
@@ -845,8 +943,8 @@ class RedisQueuedLocks::LockKeeper
         lease.max_hold_time_during_auto_extend, lease.acquirer_id, lease.host_id, lease.instrument
       )
       TraceVisitor.lock_hold_limit_reached(
-        lease.tracer, lease.trace_span, lock_key, lease.rw_modes[lock_index],
-        lease.max_hold_time_during_auto_extend
+        lease.tracer, lease.trace_span, lease.trace_lock_key(lock_index),
+        lease.rw_modes[lock_index], lease.max_hold_time_during_auto_extend
       )
     end
     status
@@ -902,8 +1000,8 @@ class RedisQueuedLocks::LockKeeper
         lease.instrument
       )
       TraceVisitor.lock_auto_extension_failed(
-        lease.tracer, lease.trace_span, lock_key, lease.rw_modes[lock_index],
-        lease.extension_ttl_at(time), error.class.name.to_s
+        lease.tracer, lease.trace_span, lease.trace_lock_key(lock_index),
+        lease.rw_modes[lock_index], lease.extension_ttl_at(time), error.class.name.to_s
       )
     end
   end
@@ -957,8 +1055,8 @@ class RedisQueuedLocks::LockKeeper
       lease.instrument
     )
     TraceVisitor.auto_extended_lock_lost(
-      lease.tracer, lease.trace_span, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
-      time - lease.started_at
+      lease.tracer, lease.trace_span, lease.trace_lock_key(lock_index),
+      lease.rw_modes[lock_index], time - lease.started_at
     )
     return unless interrupts_caller
 
@@ -991,8 +1089,9 @@ class RedisQueuedLocks::LockKeeper
       lease.extension_ttl_at(time), rem_ttl, lease.acquirer_id, lease.host_id, lease.instrument
     )
     TraceVisitor.lock_hold_limit_extended(
-      lease.tracer, lease.trace_span, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
-      hold_time, lease.hold_time_left(time), lease.extension_ttl_at(time), rem_ttl
+      lease.tracer, lease.trace_span, lease.trace_lock_key(lock_index),
+      lease.rw_modes[lock_index], hold_time, lease.hold_time_left(time),
+      lease.extension_ttl_at(time), rem_ttl
     )
   end
 
@@ -1020,6 +1119,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   def load_settings
     config = rql_client.config
     @idle_timeout = config['lock_keeper.idle_timeout']
@@ -1029,6 +1129,7 @@ class RedisQueuedLocks::LockKeeper
     @schedule_slot = config['lock_keeper.schedule_slot']
     @fiber_interruption_timeout = config['lock_keeper.fiber_interruption_timeout']
     @fiber_interruption_wait_step = config['lock_keeper.fiber_interruption_wait_step']
+    @trace_ticks = config['lock_keeper.trace_ticks']
   end
 
   # @return [Integer] In milliseconds.

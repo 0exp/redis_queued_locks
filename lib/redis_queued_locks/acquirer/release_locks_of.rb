@@ -81,7 +81,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
     #   - marks the method that everything should be instrumneted
     #     despite the enabled instrumentation sampling;
     #   - makes sense when instrumentation sampling is enabled;
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     #   - the tracer of the span of the operation with the data of its instrumentation event
     #     (`redis_queued_locks.release_locks_of`, see `RedisQueuedLocks::Tracing`);
     # @param trace_sampling_enabled [Boolean]
@@ -92,6 +92,8 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
     #   - the sampler that decides should be RQL case traced or not;
     # @param trace_sample_this [Boolean]
     #   - marks the method that everything should be traced despite the enabled trace sampling;
+    # @param trace_attributes [Hash<String,Any>,NilClass]
+    #   - custom attributes of the span of the operation (String keys);
     # @return [Hash<Symbol,Any>]
     #   Format: {
     #     ok: true,
@@ -128,7 +130,8 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
       trace_sampling_enabled,
       trace_sampling_percent,
       trace_sampler,
-      trace_sample_this
+      trace_sample_this,
+      trace_attributes
     )
       # NOTE: (arguments) the same ranges as the config keys: zero/negative sizes fail SCAN/ZSCAN
       #   (`COUNT 0`) and the batching (`each_slice(0)`);
@@ -146,15 +149,20 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
         )
       end
 
+      # NOTE: (tracing) the custom attributes have String keys (the attributes of RQL: Symbols)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
+
       # NOTE: (tracing) the span of the whole operation (the data of its instrumentation event):
       #   started before the work, finished after the work (with the error that leaves it);
       trace_sampled = RedisQueuedLocks::Tracing.should_trace?(
         tracer, trace_sampling_enabled, trace_sample_this, trace_sampling_percent, trace_sampler
       )
       trace_span = run_non_critical do
-        tracer.start_span('redis_queued_locks.release_locks_of', {
+        attributes = {
           hst_id: refused_host_id, acq_id: refused_acquirer_id
-        })
+        } #: Hash[Symbol | String, untyped]
+        attributes.merge!(trace_attributes) if trace_attributes
+        tracer.start_span('redis_queued_locks.release_locks_of', attributes)
       end if trace_sampled
       # @type var trace_error: ::Exception?
       trace_error = nil
@@ -178,13 +186,13 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOf
         raise
       ensure
         run_non_critical do
-          trace_attributes =
+          finish_attributes =
             if result
               { rel_key_cnt: result[:rel_key_cnt], tch_queue_cnt: result[:tch_queue_cnt] }
             else
               RedisQueuedLocks::Tracing::NO_ATTRIBUTES
             end
-          tracer.finish_span(trace_span, trace_attributes, trace_error)
+          tracer.finish_span(trace_span, finish_attributes, trace_error)
         end if trace_span
       end
 

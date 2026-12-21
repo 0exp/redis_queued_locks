@@ -67,11 +67,13 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
   #     (the transaction can be applied by Redis without the reply) releases these locks;
   #   - `:lock_processes` and `:held_rw_modes` are dropped when the locks are not obtained;
   # @param log_sampled [Boolean]
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass]
   #   The span of the attempt (`trace_lock_try`) or of the acquirement (`nil`: not traced): the
   #   span of the attempt events (see `trace_series_attempt`).
   # @param trace_lock_try [Boolean]
+  # @param trace_lock_keys [Array<String>,NilClass]
+  #   The lock keys of the span attributes (`trace_lock_names`, `nil`: hidden or not traced).
   # @return [Hash<Symbol,Any>]
   #   - Format: { ok: true/false, result: Symbol, lock_name: String/nil, ready_locks: Array };
   #   - `lock_name`: the first lock of the series that blocks the attempt (`nil` without it);
@@ -111,7 +113,8 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     log_sampled,
     tracer,
     trace_span,
-    trace_lock_try
+    trace_lock_try,
+    trace_lock_keys
   )
     # Step X: the failure of the attempt and the lock of the series that causes it
     # @type var inter_result: Symbol?
@@ -171,7 +174,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
           request_queues, opposite_request_queues, lock_names, acquirer_id, host_id,
           acquirer_position, priority, acquirer_dead_score, queue_ttl, lock_index_enabled,
           lock_index_grace_period, fail_fast, access_strategy, ready_locks, tracer, trace_span,
-          trace_lock_try
+          trace_lock_try, trace_lock_keys
         )
         if precheck_failure
           inter_result, failed_lock_index = precheck_failure
@@ -286,7 +289,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
           lock_states, read_mode, access_strategy, acquirer_id, acquirer_position, ready_locks
         )
         trace_series_attempt(
-          tracer, trace_span, trace_lock_try, lock_keys, lock_states, series_obstacle
+          tracer, trace_span, trace_lock_try, trace_lock_keys, lock_states, series_obstacle
         )
         if series_obstacle
           log_series_lock_obstacle(
@@ -974,10 +977,10 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
   # lock requests dropped for each lock of the series (always) and the obstacle of the lock that
   # blocks the series (`trace_lock_try`).
   #
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass] See `try_to_lock_series`.
   # @param trace_lock_try [Boolean]
-  # @param lock_keys [Array<String>]
+  # @param trace_lock_keys [Array<String>,NilClass] See `try_to_lock_series`.
   # @param lock_states [Array<Hash<Symbol,Any>>] See `series_lock_states`.
   # @param series_obstacle [Array<Symbol,Integer>,NilClass]
   #   The obstacle and the index of the lock that blocks the series (`find_series_lock_obstacle`).
@@ -989,7 +992,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     tracer,
     trace_span,
     trace_lock_try,
-    lock_keys,
+    trace_lock_keys,
     lock_states,
     series_obstacle
   )
@@ -1000,15 +1003,18 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
       dropped_requests = lock_state[:dropped_requests]
       next unless dropped_requests
 
-      TraceVisitor.dead_requests_dropped(tracer, trace_span, lock_keys[index], dropped_requests)
+      TraceVisitor.dead_requests_dropped(
+        tracer, trace_span, trace_lock_keys ? trace_lock_keys[index] : nil, dropped_requests
+      )
     end
     return unless series_obstacle && trace_lock_try
 
     obstacle, lock_index = series_obstacle
     lock_state = lock_states[lock_index]
     TraceVisitor.lock_obstacle(
-      tracer, trace_span, trace_lock_try, lock_keys[lock_index], obstacle,
-      lock_state[:waiting_request], lock_state[:opposite_waiting_request], lock_state[:obtainer]
+      tracer, trace_span, trace_lock_try, trace_lock_keys ? trace_lock_keys[lock_index] : nil,
+      obstacle, lock_state[:waiting_request], lock_state[:opposite_waiting_request],
+      lock_state[:obtainer]
     )
   end
 
@@ -1044,9 +1050,10 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
   # @param fail_fast [Boolean]
   # @param access_strategy [Symbol]
   # @param ready_locks [Array<Integer>] See `find_series_lock_obstacle`.
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param trace_span [Any,NilClass] See `try_to_lock_series`.
   # @param trace_lock_try [Boolean]
+  # @param trace_lock_keys [Array<String>,NilClass] See `try_to_lock_series`.
   # @return [Array<Symbol,Integer>,NilClass]
   #   The failure result of the attempt and the index of the lock or `nil` (continue the attempt).
   #
@@ -1078,7 +1085,8 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     ready_locks,
     tracer,
     trace_span,
-    trace_lock_try
+    trace_lock_try,
+    trace_lock_keys
   )
     read_mode = (rw_mode == :read)
     # NOTE: the same pipeline layout and the same reply reading as in Step 0.1 of the attempt
@@ -1115,7 +1123,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     )
     # NOTE: (tracing) the attempt that continues does not see the dropped dead lock requests
     trace_series_attempt(
-      tracer, trace_span, trace_lock_try, lock_keys, lock_states, series_obstacle
+      tracer, trace_span, trace_lock_try, trace_lock_keys, lock_states, series_obstacle
     )
 
     if series_obstacle

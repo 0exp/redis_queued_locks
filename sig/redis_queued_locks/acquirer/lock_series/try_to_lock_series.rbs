@@ -52,7 +52,8 @@ module RedisQueuedLocks
           bool log_sampled,
           RQL::tracerObj tracer,
           untyped? trace_span,
-          bool trace_lock_try
+          bool trace_lock_try,
+          Array[String]? trace_lock_keys
         ) -> attemptResult
 
         private
@@ -176,7 +177,7 @@ module RedisQueuedLocks
           RQL::tracerObj tracer,
           untyped? trace_span,
           bool trace_lock_try,
-          Array[String] lock_keys,
+          Array[String]? trace_lock_keys,
           Array[lockState] lock_states,
           seriesObstacle? series_obstacle
         ) -> void
@@ -205,7 +206,8 @@ module RedisQueuedLocks
           Array[Integer] ready_locks,
           RQL::tracerObj tracer,
           untyped? trace_span,
-          bool trace_lock_try
+          bool trace_lock_try,
+          Array[String]? trace_lock_keys
         ) -> seriesObstacle?
       end
     end

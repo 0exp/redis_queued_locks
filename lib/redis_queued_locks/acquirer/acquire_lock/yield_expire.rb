@@ -78,10 +78,12 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   # @param try_start_time [Integer] The start of the successful attempt (`clock_gettime`).
   # @param instrumenter [#notify] See `RedisQueuedLocks::LockKeeper`.
   # @param instrument [NilClass,Any] See `RedisQueuedLocks::LockKeeper`.
-  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
   # @param lock_span [Any,NilClass]
   #   The span of the `lock` invocation (`nil`: not traced): the hold and the release spans are its
   #   children.
+  # @param trace_lock_key [String,NilClass]
+  #   The lock key of the span attributes (`trace_lock_names`, `nil`: hidden or not traced).
   # @yield Custom logic that should be invoked under the obtained lock.
   # @yieldparam lease [RedisQueuedLocks::LockKeeper::LockLease]
   #   The lease of an auto extended block of code (only for a block with arguments).
@@ -124,6 +126,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
     instrument,
     tracer,
     lock_span,
+    trace_lock_key,
     &block
   )
     initial_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
@@ -139,7 +142,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
     if block
       # NOTE: (tracing) the span of the block of code: before the lease (the keeper reports to it)
       hold_span = TraceVisitor.start_lock_hold(
-        tracer, lock_span, lock_key, rw_mode, timed, auto_extend, max_hold_time_during_auto_extend
+        tracer, lock_span, trace_lock_key, rw_mode, timed, auto_extend,
+        max_hold_time_during_auto_extend
       )
 
       # NOTE: (auto extension) inside the `ensure` scope of the lock release: the lease of an
@@ -168,7 +172,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
           instr_sampled,
           instrument,
           tracer,
-          hold_span
+          hold_span,
+          (hold_span && trace_lock_key) ? [trace_lock_key] : nil
         )
         # NOTE: (auto extension) the block of code gets its lease when it takes an argument (no
         #   object for a block without arguments, a lambda without parameters gets no argument);
@@ -215,7 +220,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
 
     if should_expire || should_decrease
       release_span = TraceVisitor.start_lock_release(
-        tracer, lock_span, lock_key, rw_mode, should_expire ? :expire : :decrease,
+        tracer, lock_span, trace_lock_key, rw_mode, should_expire ? :expire : :decrease,
         rw_mode == :read || lock_lease != nil
       )
       # @type var release_error: ::Exception?

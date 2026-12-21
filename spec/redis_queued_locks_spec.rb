@@ -5203,9 +5203,10 @@ RSpec.shared_examples 'redis_queued_locks' do
 
   describe 'tracing' do
     # NOTE: the fake tracer: the spans with their parents (the current span is the last started
-    #   span that is not finished yet, like the context of OpenTelemetry in one thread), their
-    #   events (the lock keeper adds them from its thread) and the spans finished out of the
-    #   reverse order of their start (`lifo_violations`);
+    #   span of the fiber that is not finished yet, like the context of OpenTelemetry), the links
+    #   of the root spans (`start_root_span`: the lock keeper ticks), their events (the lock keeper
+    #   adds them from its thread) and the spans finished out of the reverse order of their start
+    #   (`lifo_violations`);
     let(:test_tracer_class) do
       Class.new do
         attr_reader :spans
@@ -5213,19 +5214,32 @@ RSpec.shared_examples 'redis_queued_locks' do
 
         def initialize
           @spans = []
-          @current_spans = []
+          @current_spans = Hash.new { |stacks, fiber| stacks[fiber] = [] }.compare_by_identity
           @lifo_violations = 0
           @mutex = Mutex.new
         end
 
         def start_span(name, attributes)
           @mutex.synchronize do
+            current_spans = @current_spans[Fiber.current]
             span = {
-              name:, attributes:, parent: @current_spans.last, events: [],
+              name:, attributes:, parent: current_spans.last, links: [], events: [],
               finish_attributes: nil, error: nil, finished: false
             }
             @spans << span
-            @current_spans << span
+            current_spans << span
+            span
+          end
+        end
+
+        def start_root_span(name, attributes, linked_spans)
+          @mutex.synchronize do
+            span = {
+              name:, attributes:, parent: nil, links: linked_spans, events: [],
+              finish_attributes: nil, error: nil, finished: false
+            }
+            @spans << span
+            @current_spans[Fiber.current] << span
             span
           end
         end
@@ -5236,8 +5250,9 @@ RSpec.shared_examples 'redis_queued_locks' do
 
         def finish_span(span, attributes, error)
           @mutex.synchronize do
-            @lifo_violations += 1 unless @current_spans.last.equal?(span)
-            @current_spans.delete_if { |current_span| current_span.equal?(span) }
+            current_spans = @current_spans[Fiber.current]
+            @lifo_violations += 1 unless current_spans.last.equal?(span)
+            current_spans.delete_if { |current_span| current_span.equal?(span) }
             span.merge!(finish_attributes: attributes, error:, finished: true)
           end
         end
@@ -5787,14 +5802,291 @@ RSpec.shared_examples 'redis_queued_locks' do
       )])
     end
 
+    specify 'trace_attributes: the custom attributes of the root span of each operation' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+      void_tracer = RedisQueuedLocks::Tracing::VoidTracer
+      custom = { 'app.request_id' => 'req-1', 'app.retry' => 2 }
+      custom_keys = custom.keys
+      root_span_names = %w[
+        redis_queued_locks.lock redis_queued_locks.lock_series redis_queued_locks.extend_lock_ttl
+        redis_queued_locks.explicit_read_lock_release redis_queued_locks.explicit_lock_release
+        redis_queued_locks.explicit_all_locks_release redis_queued_locks.release_locks_of
+        redis_queued_locks.release_locks_of_acquirer redis_queued_locks.release_locks_of_host
+        redis_queued_locks.clear_dead_requests redis_queued_locks.reindex_locks
+      ]
+
+      client.lock('trace.custom', ttl: 10_000, trace_attributes: custom) { :block }
+      client.lock!('trace.custom', ttl: 10_000, trace_attributes: custom) { :block }
+      client.lock_series('trace.custom.a', 'trace.custom.b', trace_attributes: custom) { :block }
+      client.lock_series!('trace.custom.a', 'trace.custom.b', trace_attributes: custom) { :block }
+      client.lock('trace.custom', ttl: 10_000, tracer: void_tracer)
+      client.lock('trace.custom.read', ttl: 10_000, rw_mode: :read, tracer: void_tracer)
+      client.extend_lock_ttl('trace.custom', 1_000, trace_attributes: custom)
+      client.unlock_read('trace.custom.read', trace_attributes: custom)
+      client.unlock('trace.custom', trace_attributes: custom)
+      client.clear_locks(trace_attributes: custom)
+      client.clear_current_locks(trace_attributes: custom)
+      client.clear_locks_of_acquirer(client.current_acquirer_id, trace_attributes: custom)
+      client.clear_locks_of_host(client.current_host_id, trace_attributes: custom)
+      client.clear_dead_requests(dead_ttl: 1, trace_attributes: custom)
+      client.reindex_locks(trace_attributes: custom)
+
+      root_spans, child_spans = tracer.spans.partition { |span| span[:parent] == nil }
+      expect(root_spans.map { |span| span[:name] }.uniq).to match_array(root_span_names)
+      # NOTE: the custom attributes (String keys) are added to the RQL attributes (Symbol keys)
+      expect(root_spans.map { |span| span[:attributes].slice(*custom_keys) }).to all(eq(custom))
+      expect(tracer.span('redis_queued_locks.lock')[:attributes]).to include(
+        lock_key: 'rql:lock:trace.custom', rw_mode: :write
+      )
+      expect(tracer.span('redis_queued_locks.explicit_all_locks_release')[:attributes])
+        .to eq(custom)
+      # NOTE: the child spans and the events get no custom attributes
+      expect(child_spans).not_to be_empty
+      expect(child_spans.map { |span| span[:attributes].keys & custom_keys }).to all(be_empty)
+      expect(tracer.lifo_violations).to eq(0)
+
+      # NOTE: (RBS) type-invalid values can't reach the runtime validation under the RBS runtime
+      #   type checks (the hook raises first)
+      unless RBS_RUNTIME_TEST
+        tracer.spans.clear
+        # NOTE: validated without the tracing too (Symbol keys would overwrite the RQL attributes)
+        [{ lock_key: 'app' }, ['app'], 'app'].each do |invalid_attributes|
+          expect do
+            client.lock('trace.custom', trace_attributes: invalid_attributes, tracer: void_tracer)
+          end.to raise_error(RedisQueuedLocks::ArgumentError, /trace_attributes/)
+          expect do
+            client.lock_series('trace.custom.a', trace_attributes: invalid_attributes)
+          end.to raise_error(RedisQueuedLocks::ArgumentError, /trace_attributes/)
+          expect do
+            client.unlock('trace.custom', trace_attributes: invalid_attributes)
+          end.to raise_error(RedisQueuedLocks::ArgumentError, /trace_attributes/)
+          expect do
+            client.clear_locks(trace_attributes: invalid_attributes)
+          end.to raise_error(RedisQueuedLocks::ArgumentError, /trace_attributes/)
+        end
+        expect(tracer.spans).to be_empty
+      end
+      expect(client.keys).to be_empty
+    end
+
+    specify 'trace_lock_names: the lock keys of the span attributes (plain, digest, hidden)' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = tracer
+        config['trace_lock_names'] = :digest
+      end
+      other_client = RedisQueuedLocks::Client.new(redis)
+      digest = -> (lock_key) { Digest::SHA256.hexdigest(lock_key)[0, 16] }
+      attribute_values = lambda do |name|
+        tracer.spans.flat_map do |span|
+          [
+            span[:attributes], span[:finish_attributes],
+            *span[:events].map { |event| event[:attributes] }
+          ].compact.filter_map { |attributes| [attributes[name]] if attributes.key?(name) }
+        end.map(&:first)
+      end
+      lock_key = 'rql:lock:trace.names'
+      lock_keys = %w[rql:lock:trace.names.a rql:lock:trace.names.b]
+
+      # NOTE: (digest) the spans and the events of the acquirement, the attempt, the hold (the
+      #   lease events), the release
+      client.lock(
+        'trace.names', ttl: 300, auto_extend: true, max_hold_time_during_auto_extend: 1_000,
+        trace_lock_try: true
+      ) { |lease| lease.hold_for(2_000) }
+      expect(tracer.span('redis_queued_locks.lock.hold')[:events].map { |event| event[:name] })
+        .to eq(['lock_hold_limit_extended'])
+      expect(attribute_values.call(:lock_key).size).to be >= 6
+      expect(attribute_values.call(:lock_key)).to all(eq(digest.call(lock_key)))
+
+      # NOTE: (digest) the lock series: the lock keys, the lock that fails the series
+      other_client.lock('trace.names.b', ttl: 10_000)
+      tracer.spans.clear
+      client.lock_series(
+        'trace.names.a', 'trace.names.b',
+        retry_count: 1, retry_delay: 10, retry_jitter: 0, trace_lock_try: true
+      )
+      expect(attribute_values.call(:lock_keys)).to all(eq(lock_keys.map(&digest)))
+      expect(attribute_values.call(:failed_lock_key)).to eq([digest.call(lock_keys.last)] * 3)
+      # NOTE: the intermediate obtaining of the first lock, the obstacle of the second one
+      expect(attribute_values.call(:lock_key)).to match_array(lock_keys.map(&digest))
+      other_client.clear_locks
+
+      # NOTE: (hidden) no lock keys: `nil` values (the OpenTelemetry tracer drops them)
+      tracer.spans.clear
+      client.lock_series('trace.names.a', 'trace.names.b', trace_lock_names: :hidden) { :block }
+      client.lock('trace.names', ttl: 10_000, trace_lock_names: :hidden)
+      client.extend_lock_ttl('trace.names', 1_000, trace_lock_names: :hidden)
+      client.unlock('trace.names', trace_lock_names: :hidden)
+      client.lock('trace.names', ttl: 10_000, rw_mode: :read, trace_lock_names: :hidden)
+      client.unlock_read('trace.names', trace_lock_names: :hidden)
+      expect(attribute_values.call(:lock_keys).size).to be >= 4
+      expect(attribute_values.call(:lock_keys)).to all(be_nil)
+      expect(attribute_values.call(:lock_key).size).to be >= 6
+      expect(attribute_values.call(:lock_key)).to all(be_nil)
+      expect(attribute_values.call(:lock_key_queue)).to eq([nil])
+
+      # NOTE: (plain, per call) the lock keys as they are; (digest) the mutation operations
+      tracer.spans.clear
+      client.lock('trace.names', ttl: 10_000, trace_lock_names: :plain)
+      client.unlock('trace.names')
+      expect(tracer.span('redis_queued_locks.lock')[:attributes]).to include(lock_key:)
+      expect(tracer.span('redis_queued_locks.explicit_lock_release')[:attributes]).to eq(
+        lock_key: digest.call(lock_key),
+        lock_key_queue: digest.call('rql:lock_queue:trace.names')
+      )
+
+      # NOTE: (RBS) a type-invalid value can't reach the runtime validation under the RBS runtime
+      #   type checks (the hook raises first)
+      unless RBS_RUNTIME_TEST
+        expect { client.lock('trace.names', trace_lock_names: :none) }.to raise_error(
+          RedisQueuedLocks::ArgumentError, /trace_lock_names/
+        )
+        expect { client.lock_series('trace.names.a', trace_lock_names: :none) }.to raise_error(
+          RedisQueuedLocks::ArgumentError, /trace_lock_names/
+        )
+        expect { client.unlock('trace.names', trace_lock_names: :none) }.to raise_error(
+          RedisQueuedLocks::ArgumentError, /trace_lock_names/
+        )
+      end
+      expect(tracer.lifo_violations).to eq(0)
+      expect(client.keys).to be_empty
+    end
+
+    specify 'lock keeper ticks: one root span per tracer of the traced leases of the tick' do
+      client = RedisQueuedLocks::Client.new(redis)
+      keeper = client.lock_keeper
+      tracer_a = test_tracer_class.new
+      tracer_b = test_tracer_class.new
+      hold_a1 = tracer_a.start_span('hold.a1', RedisQueuedLocks::Tracing::NO_ATTRIBUTES)
+      hold_b = tracer_b.start_span('hold.b', RedisQueuedLocks::Tracing::NO_ATTRIBUTES)
+      hold_a2 = tracer_a.start_span('hold.a2', RedisQueuedLocks::Tracing::NO_ATTRIBUTES)
+      # NOTE: long ttls: no tick of the keeper thread during the example (the tick is called here)
+      keep = lambda do |lock_names, tracer, trace_span|
+        keeper.keep(
+          lock_names.map { |name| "rql:lock:#{name}" },
+          lock_names.map { |name| "rql:lock_readers:#{name}" },
+          lock_names.map { nil }, lock_names.map { :write }, lock_names,
+          'tick_acquirer', 'tick_host',
+          Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond), 100_000, 100_000, nil,
+          false, 0, RedisQueuedLocks::Logging::VoidLogger, false,
+          RedisQueuedLocks::Instrument::VoidNotifier, false, nil, tracer, trace_span, nil
+        )
+      end
+      leases = [
+        keep.call(%w[tick.a1.x tick.a1.y], tracer_a, hold_a1),
+        keep.call(%w[tick.void], RedisQueuedLocks::Tracing::VoidTracer, nil),
+        keep.call(%w[tick.b], tracer_b, hold_b),
+        keep.call(%w[tick.a2], tracer_a, hold_a2)
+      ]
+      lock_indexes = [[0, 1], [0], [0], [0]]
+
+      tick_spans = keeper.send(:start_tick_spans, leases, lock_indexes)
+      lost = RedisQueuedLocks::LockKeeper::EXTEND_LOCK_LUA_LOST_LOCK_REPLY
+      keeper.send(:finish_tick_spans, tick_spans, lock_indexes, [1, lost, 1, 1, 1], nil)
+      leases.each { |lease| keeper.forget(lease) }
+
+      # NOTE: the span of a tracer is linked to the hold spans of this tracer only (the order of
+      #   the leases), the lease without a span is not traced
+      tick_a = tracer_a.span('redis_queued_locks.lock_keeper.tick')
+      tick_b = tracer_b.span('redis_queued_locks.lock_keeper.tick')
+      expect(tracer_a.spans.count { |span| span[:name] == 'redis_queued_locks.lock_keeper.tick' })
+        .to eq(1)
+      expect(tick_a).to include(
+        parent: nil, attributes: { leases: 2, locks: 3 }, finished: true, error: nil,
+        finish_attributes: { extended_locks: 2, lost_locks: 1 }
+      )
+      expect(tick_a[:links].size).to eq(2)
+      expect(tick_a[:links].first).to equal(hold_a1)
+      expect(tick_a[:links].last).to equal(hold_a2)
+      expect(tick_b).to include(
+        parent: nil, attributes: { leases: 1, locks: 1 }, finished: true,
+        finish_attributes: { extended_locks: 1, lost_locks: 0 }
+      )
+      expect(tick_b[:links].size).to eq(1)
+      expect(tick_b[:links].first).to equal(hold_b)
+      [hold_a2, hold_a1].each { |span| tracer_a.finish_span(span, RedisQueuedLocks::Tracing::NO_ATTRIBUTES, nil) }
+      tracer_b.finish_span(hold_b, RedisQueuedLocks::Tracing::NO_ATTRIBUTES, nil)
+      expect(tracer_a.lifo_violations).to eq(0)
+      expect(tracer_b.lifo_violations).to eq(0)
+    end
+
+    specify 'lock keeper ticks: root spans linked to the hold spans (lock_keeper.trace_ticks)' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = tracer
+        config['lock_keeper.trace_ticks'] = true
+      end
+      tick_spans = lambda do
+        tracer.spans.select { |span| span[:name] == 'redis_queued_locks.lock_keeper.tick' }
+      end
+
+      # NOTE: the block is longer than the lock ttl: the lock is extended by the keeper ticks
+      client.lock('trace.tick', ttl: 300, auto_extend: true) { sleep(0.5) }
+      hold_span = tracer.span('redis_queued_locks.lock.hold')
+      expect(tick_spans.call).not_to be_empty
+      expect(tick_spans.call).to all(include(
+        parent: nil, attributes: { leases: 1, locks: 1 }, finished: true, error: nil
+      ))
+      expect(tick_spans.call.map { |span| span[:links] }).to all(
+        satisfy { |links| links.size == 1 && links.first.equal?(hold_span) }
+      )
+      expect(tick_spans.call.first[:finish_attributes]).to eq(extended_locks: 1, lost_locks: 0)
+      expect(hold_span[:finish_attributes][:auto_extensions]).to be >= 1
+      expect(tracer.lifo_violations).to eq(0)
+
+      # NOTE: a lock series is one lease with all its locks
+      tracer.spans.clear
+      client.lock_series('trace.tick.a', 'trace.tick.b', ttl: 300, auto_extend: true) do
+        sleep(0.25)
+      end
+      expect(tick_spans.call.first).to include(
+        attributes: { leases: 1, locks: 2 },
+        finish_attributes: { extended_locks: 2, lost_locks: 0 }
+      )
+
+      # NOTE: a failed tick: the error is an attribute (the keeper retries the extension)
+      tracer.spans.clear
+      allow(client.lock_keeper).to receive(:pipeline_lease_extension).and_raise(
+        RedisClient::ConnectionError, 'broken extension'
+      )
+      client.lock('trace.tick', ttl: 300, auto_extend: true) { sleep(0.2) }
+      expect(tick_spans.call.first).to include(
+        finish_attributes: { error: 'RedisClient::ConnectionError' }, error: nil, finished: true
+      )
+      expect(tracer.span('redis_queued_locks.lock.hold')[:events].first).to include(
+        name: 'lock_auto_extension_failed'
+      )
+      RSpec::Mocks.space.proxy_for(client.lock_keeper).reset
+
+      # NOTE: the ticks are not traced by default, nor the ticks of the blocks that are not traced
+      default_tracer = test_tracer_class.new
+      default_client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = default_tracer
+      end
+      default_client.lock('trace.tick', ttl: 300, auto_extend: true) { sleep(0.25) }
+      expect(default_tracer.spans.map { |span| span[:name] }).not_to include(
+        'redis_queued_locks.lock_keeper.tick'
+      )
+      tracer.spans.clear
+      client.lock(
+        'trace.tick', ttl: 300, auto_extend: true, tracer: RedisQueuedLocks::Tracing::VoidTracer
+      ) { sleep(0.25) }
+      expect(tracer.spans).to be_empty
+      expect(client.keys).to be_empty
+    end
+
     specify 'a broken tracer never breaks the locks' do
       broken_start_tracer = Class.new do
         def start_span(_name, _attributes) = raise(StandardError, 'broken start_span')
+        def start_root_span(_name, _attributes, _links) = raise(StandardError, 'broken root span')
         def add_event(_span, _name, _attributes) = nil
         def finish_span(_span, _attributes, _error) = nil
       end.new
       broken_finish_tracer = Class.new do
         def start_span(_name, _attributes) = Object.new
+        def start_root_span(_name, _attributes, _links) = Object.new
         def add_event(_span, _name, _attributes) = raise(StandardError, 'broken add_event')
         def finish_span(_span, _attributes, _error) = raise(StandardError, 'broken finish_span')
       end.new
@@ -5844,6 +6136,13 @@ RSpec.shared_examples 'redis_queued_locks' do
         invalid.call('trace_sampling_percent', '15')
         invalid.call('trace_sampling_enabled', nil)
         invalid.call('trace_lock_try', 1)
+        valid.call('trace_lock_names', :plain)
+        valid.call('trace_lock_names', :digest)
+        valid.call('trace_lock_names', :hidden)
+        invalid.call('trace_lock_names', :none)
+        invalid.call('trace_lock_names', 'digest')
+        valid.call('lock_keeper.trace_ticks', true)
+        invalid.call('lock_keeper.trace_ticks', nil)
       end
 
       aggregate_failures 'tracer' do
@@ -5853,17 +6152,32 @@ RSpec.shared_examples 'redis_queued_locks' do
         # NOTE: optional parameters, keyword parameters and a block parameter are allowed
         valid.call('tracer', Class.new do
           def start_span(_name, _attributes = {}, &_block) = nil
+          def start_root_span(_name, _attributes, _links = [], foo: nil) = nil
           def add_event(_span, _name, _attributes, *) = nil
           def finish_span(_span, _attributes, _error = nil, **) = nil
         end.new)
         invalid.call('tracer', Object.new)
         invalid.call('tracer', Class.new do
           def start_span(_name) = nil
+          def start_root_span(_name, _attributes, _links) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, _error) = nil
+        end.new)
+        # NOTE: the root spans of the lock keeper ticks (`start_root_span`) are required
+        invalid.call('tracer', Class.new do
+          def start_span(_name, _attributes) = nil
           def add_event(_span, _name, _attributes) = nil
           def finish_span(_span, _attributes, _error) = nil
         end.new)
         invalid.call('tracer', Class.new do
           def start_span(_name, _attributes) = nil
+          def start_root_span(_name, _attributes) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, _error) = nil
+        end.new)
+        invalid.call('tracer', Class.new do
+          def start_span(_name, _attributes) = nil
+          def start_root_span(_name, _attributes, _links) = nil
           def add_event(_span, _name, _attributes) = nil
           def finish_span(_span, _attributes, error:) = nil
         end.new)
@@ -6015,6 +6329,50 @@ RSpec.shared_examples 'redis_queued_locks' do
         )
         expect(otel_exporter.finished_spans).to be_empty
         expect(OpenTelemetry::Trace.current_span).to eq(OpenTelemetry::Trace::Span::INVALID)
+      end
+
+      specify 'custom attributes, hidden lock names, the root spans of the lock keeper ticks' do
+        OpenTelemetry.tracer_provider = otel_provider
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+          config['lock_keeper.trace_ticks'] = true
+        end
+
+        # NOTE: the custom attributes are recorded as they are (no prefix)
+        client.lock(
+          'otel.custom', ttl: 10_000, trace_lock_names: :digest,
+          trace_attributes: { 'app.request_id' => 'req-1', 'app.flags' => %w[a b] }
+        ) { nil }
+        expect(otel_spans.call['redis_queued_locks.lock'].attributes).to include(
+          'app.request_id' => 'req-1', 'app.flags' => %w[a b],
+          'redis_queued_locks.lock_key' => Digest::SHA256.hexdigest('rql:lock:otel.custom')[0, 16]
+        )
+
+        # NOTE: hidden lock names are not recorded (the lock keys of a series too)
+        otel_exporter.reset
+        client.lock_series('otel.hidden.a', 'otel.hidden.b', trace_lock_names: :hidden) { nil }
+        recorded_attributes = otel_exporter.finished_spans.flat_map { |span| span.attributes.keys }
+        expect(recorded_attributes).not_to include(
+          'redis_queued_locks.lock_key', 'redis_queued_locks.lock_keys'
+        )
+
+        # NOTE: the tick span: a root span (a new trace) linked to the hold span
+        otel_exporter.reset
+        client.lock('otel.tick', ttl: 300, auto_extend: true) { sleep(0.25) }
+        finished_spans = otel_exporter.finished_spans
+        hold_span = finished_spans.find { |span| span.name == 'redis_queued_locks.lock.hold' }
+        tick_span =
+          finished_spans.find { |span| span.name == 'redis_queued_locks.lock_keeper.tick' }
+        expect(tick_span.parent_span_id).to eq(OpenTelemetry::Trace::INVALID_SPAN_ID)
+        expect(tick_span.trace_id).not_to eq(hold_span.trace_id)
+        expect(tick_span.links.map { |link| link.span_context.span_id }).to eq([hold_span.span_id])
+        expect(tick_span.kind).to eq(:internal)
+        expect(tick_span.attributes).to include(
+          'redis_queued_locks.leases' => 1, 'redis_queued_locks.locks' => 1,
+          'redis_queued_locks.extended_locks' => 1, 'redis_queued_locks.lost_locks' => 0
+        )
+        expect(OpenTelemetry::Trace.current_span).to eq(OpenTelemetry::Trace::Span::INVALID)
+        expect(client.keys).to be_empty
       end
 
       specify 'ParentBasedSampler: the sampling decision of the current trace' do
@@ -9135,7 +9493,7 @@ RSpec.shared_examples 'redis_queued_locks' do
           false, 15, RedisQueuedLocks::Logging::Sampler, false,
           false, 15, RedisQueuedLocks::Instrument::Sampler, false,
           RedisQueuedLocks::Tracing::VoidTracer,
-          false, 15, RedisQueuedLocks::Tracing::Sampler, false
+          false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
         )
       end.to raise_error(RedisQueuedLocks::ArgumentError, /rw_mode/)
       # NOTE: (RBS) a type-invalid value (`nil` for `bool all_read_locks`) can't reach the runtime
@@ -9149,7 +9507,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
             false, 15, RedisQueuedLocks::Instrument::Sampler, false,
             RedisQueuedLocks::Tracing::VoidTracer,
-            false, 15, RedisQueuedLocks::Tracing::Sampler, false
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
           )
         end.to raise_error(RedisQueuedLocks::ArgumentError, /all_read_locks/)
         # NOTE: `all_read_locks` is ignored for `:write` mode
@@ -9161,7 +9519,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
             false, 15, RedisQueuedLocks::Instrument::Sampler, false,
             RedisQueuedLocks::Tracing::VoidTracer,
-            false, 15, RedisQueuedLocks::Tracing::Sampler, false
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
           )
         ).to eq({ ok: false, result: :async_expire_or_no_lock })
       end
@@ -11167,7 +11525,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond), 100, 100, nil,
             false, 0, RedisQueuedLocks::Logging::VoidLogger, false,
             RedisQueuedLocks::Instrument::VoidNotifier, false, nil,
-            RedisQueuedLocks::Tracing::VoidTracer, nil
+            RedisQueuedLocks::Tracing::VoidTracer, nil, nil
           )
           leases = client.lock_keeper.instance_variable_get(:@leases).keys
           writer.write(Marshal.dump([leases.size, leases.first.equal?(child_lease)]))

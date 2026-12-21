@@ -6,12 +6,14 @@ module RedisQueuedLocks
 
       # NOTE: (rbs test) not hooked: `Tracing.valid_interface?` introspects `#parameters` of the
       #   tracers, and a hooked method has the `(*rest, &block)` parameters;
-      %a{rbs:test:skip} def self.start_span: (String name, Hash[Symbol, untyped] attributes) -> SpanHandle
-      %a{rbs:test:skip} def self.add_event: (SpanHandle span, String name, Hash[Symbol, untyped] attributes) -> void
-      %a{rbs:test:skip} def self.finish_span: (SpanHandle span, Hash[Symbol, untyped] attributes, ::Exception? error) -> void
+      %a{rbs:test:skip} def self.start_span: (String name, Hash[Symbol | String, untyped] attributes) -> SpanHandle
+      %a{rbs:test:skip} def self.start_root_span: (String name, Hash[Symbol | String, untyped] attributes, Array[SpanHandle] linked_spans) -> SpanHandle
+      %a{rbs:test:skip} def self.add_event: (SpanHandle span, String name, Hash[Symbol | String, untyped] attributes) -> void
+      %a{rbs:test:skip} def self.finish_span: (SpanHandle span, Hash[Symbol | String, untyped] attributes, ::Exception? error) -> void
 
-      private def self.otel_attributes: (Hash[Symbol, untyped] attributes) -> Hash[String, untyped]
+      private def self.otel_attributes: (Hash[Symbol | String, untyped] attributes) -> Hash[String, untyped]
       private def self.otel_attribute_value: (untyped value) -> untyped
+      private def self.otel_primitive_value: (untyped value) -> (String | Integer | Float | bool | nil)
       private def self.otel_string: (String value) -> String
     end
   end

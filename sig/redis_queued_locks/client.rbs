@@ -73,7 +73,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) ?{ (?) -> untyped } -> RQL::Acquirer::AcquireLock::acquireResult
 
     def lock!: (
@@ -114,7 +116,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) ?{ (?) -> untyped } -> RQL::Acquirer::AcquireLock::acquireResult
 
     def lock_series: (
@@ -157,7 +161,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) ?{ (?) -> untyped } -> RQL::Acquirer::LockSeries::lockSeriesResult
 
     def lock_series!: (
@@ -199,7 +205,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) ?{ (?) -> untyped } -> RQL::Acquirer::LockSeries::lockSeriesResult
 
     def unlock: (
@@ -219,7 +227,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseLock::releaseResult
     alias release_lock unlock
 
@@ -242,7 +252,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseReadLock::releaseResult
     alias release_read_lock unlock_read
 
@@ -293,7 +305,9 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ExtendLockTTL::extendResult
 
     def clear_locks: (
@@ -313,7 +327,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseAllLocks::releaseResult
     alias release_locks clear_locks
 
@@ -337,7 +352,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseLocksOf::releaseResult
     alias release_locks_of clear_locks_of
 
@@ -359,7 +375,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseLocksOf::releaseResult
     alias release_current_locks clear_current_locks
 
@@ -382,7 +399,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseLocksOfAcquirer::releaseResult
     alias release_locks_of_acquirer clear_locks_of_acquirer
 
@@ -405,7 +423,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReleaseLocksOfHost::releaseResult
     alias release_locks_of_host clear_locks_of_host
 
@@ -441,7 +460,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ClearDeadRequests::clearResult
 
     def reindex_locks: (
@@ -463,7 +483,8 @@ module RedisQueuedLocks
       ?trace_sampling_enabled: bool,
       ?trace_sampling_percent: Integer,
       ?trace_sampler: RQL::Tracing::samplerObj,
-      ?trace_sample_this: bool
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
     ) -> RQL::Acquirer::ReindexLocks::reindexResult
   end
 end

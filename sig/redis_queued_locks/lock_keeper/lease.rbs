@@ -31,6 +31,7 @@ module RedisQueuedLocks
       attr_reader instrument: untyped?
       attr_reader tracer: RQL::tracerObj
       attr_reader trace_span: untyped?
+      attr_reader trace_lock_keys: Array[String]?
       attr_reader auto_extensions: Integer
 
       @hold_deadline: Integer?
@@ -60,7 +61,8 @@ module RedisQueuedLocks
         bool instr_sampled,
         untyped? instrument,
         RQL::tracerObj tracer,
-        untyped? trace_span
+        untyped? trace_span,
+        Array[String]? trace_lock_keys
       ) -> void
 
       def lost?: () -> bool
@@ -78,6 +80,7 @@ module RedisQueuedLocks
       def hold_stopped?: () -> bool
       def extension_ttl_at: (Integer time) -> Integer
       def count_auto_extension: () -> void
+      def trace_lock_key: (Integer lock_index) -> String?
       def schedule_extension: (Integer time) -> void
     end
   end

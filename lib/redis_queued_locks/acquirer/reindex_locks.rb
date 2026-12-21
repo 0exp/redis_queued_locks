@@ -41,7 +41,7 @@ module RedisQueuedLocks::Acquirer::ReindexLocks
     # @param instr_sampling_percent [Integer]
     # @param instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
     # @param instr_sample_this [Boolean]
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     #   - the tracer of the span of the operation with the data of its instrumentation event
     #     (`redis_queued_locks.reindex_locks`, see `RedisQueuedLocks::Tracing`);
     # @param trace_sampling_enabled [Boolean]
@@ -52,6 +52,8 @@ module RedisQueuedLocks::Acquirer::ReindexLocks
     #   - the sampler that decides should be RQL case traced or not;
     # @param trace_sample_this [Boolean]
     #   - marks the method that everything should be traced despite the enabled trace sampling;
+    # @param trace_attributes [Hash<String,Any>,NilClass]
+    #   - custom attributes of the span of the operation (String keys);
     # @return [Hash<Symbol,Boolean|Hash<Symbol,Integer>>]
     #   Format: { ok: true, result: { idx_key_cnt: Integer } } (the number of indexed keys)
     #
@@ -79,7 +81,8 @@ module RedisQueuedLocks::Acquirer::ReindexLocks
       trace_sampling_enabled,
       trace_sampling_percent,
       trace_sampler,
-      trace_sample_this
+      trace_sample_this,
+      trace_attributes
     )
       # NOTE: (arguments) the same ranges as the config keys: zero/negative sizes fail SCAN
       #   (`COUNT 0`), a non-positive queue ttl expires the lock queues without TTL at once;
@@ -103,6 +106,9 @@ module RedisQueuedLocks::Acquirer::ReindexLocks
         )
       end
 
+      # NOTE: (tracing) the custom attributes have String keys (the attributes of RQL: Symbols)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
+
       # NOTE: (tracing) the span of the whole operation (the data of its instrumentation event):
       #   started before the work, finished after the work (with the error that leaves it);
       trace_sampled = RedisQueuedLocks::Tracing.should_trace?(
@@ -110,7 +116,8 @@ module RedisQueuedLocks::Acquirer::ReindexLocks
       )
       trace_span = run_non_critical do
         tracer.start_span(
-          'redis_queued_locks.reindex_locks', RedisQueuedLocks::Tracing::NO_ATTRIBUTES
+          'redis_queued_locks.reindex_locks',
+          trace_attributes || RedisQueuedLocks::Tracing::NO_ATTRIBUTES
         )
       end if trace_sampled
       # @type var trace_error: ::Exception?

@@ -308,6 +308,13 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   # - should be a positive Float or Integer;
   config['lock_keeper.fiber_interruption_wait_step'] = 0.001
 
+  # (default: false)
+  # - (tracing) each tick of the lock keeper that extends the locks of a traced block of code is a root span
+  #   (`redis_queued_locks.lock_keeper.tick`: a new trace) linked to the hold spans of these blocks (see "Tracing");
+  # - disabled by default: a long block of code is extended by many ticks (each tick is a trace);
+  # - should be a boolean;
+  config['lock_keeper.trace_ticks'] = false
+
   # NOTE: the `lock_keeper.*` settings are read when the lock keeper thread starts: a changed
   #   setting takes effect at the next start of the thread (after its idle timeout);
 
@@ -577,6 +584,8 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   # - RedisQueuedLocks::Tracing::OpenTelemetry: OpenTelemetry spans (the `opentelemetry-api` gem should be required in your app);
   # - you can provide your own tracer that should realize the following interface:
   #   - `start_span(name, attributes) => span` (starts the span as the current one, `nil` when the span is not started);
+  #   - `start_root_span(name, attributes, linked_spans) => span` (starts a root span (a new trace) linked to the given spans
+  #     as the current one: the lock keeper ticks, see `config['lock_keeper.trace_ticks']`);
   #   - `add_event(span, name, attributes) => void` (can be called from another thread: the lock keeper thread);
   #   - `finish_span(span, attributes, error) => void` (the final attributes, the error that leaves the span or `nil`);
   config['tracer'] = RedisQueuedLocks::Tracing::VoidTracer
@@ -607,6 +616,14 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   #   the configured percent is used for RQL operations without a trace;
   # - you can provide your own trace sampler that should realize `sampling_happened?(percent) => boolean` interface;
   config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler
+
+  # (default: :plain)
+  # - the lock names in the span attributes (`lock_key`, `lock_keys`, `lock_key_queue`, `failed_lock_key`):
+  #   - `:plain` - the lock keys as they are (`"rql:lock:my_lock"`);
+  #   - `:digest` - the first 16 hex characters of the SHA-256 digest of the lock key (the same lock gives the same digest,
+  #     the lock name does not leave your application);
+  #   - `:hidden` - no lock keys (`nil` values: the OpenTelemetry tracer does not record them);
+  config['trace_lock_names'] = :plain
 end
 ```
 
@@ -708,6 +725,8 @@ def lock(
   trace_sampling_percent: config['trace_sampling_percent'],
   trace_sampler: config['trace_sampler'],
   trace_sample_this: false,
+  trace_lock_names: config['trace_lock_names'],
+  trace_attributes: nil,
   &block
 )
 ```
@@ -939,6 +958,13 @@ def lock(
 - `trace_sample_this` - (optional) `[Boolean]`
   - marks the method that everything should be traced despite the enabled trace sampling;
   - `false` by default;
+- `trace_lock_names` - (optional) `[Symbol]`
+  - the lock names in the span attributes: `:plain` (the lock keys), `:digest` (the digests of the lock keys), `:hidden` (no lock keys);
+  - pre-configured in `config['trace_lock_names']`;
+- `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+  - custom attributes of the root span of the invocation (`redis_queued_locks.lock`): your attribute names (String keys, recorded as is),
+    String, Symbol, Integer, Float, Boolean values or Arrays of them;
+  - `nil` by default (no custom attributes);
 - `block` - (optional) `[Block]`
   - A block of code that should be executed after the successfully acquired lock.
   - If block is **passed** the obtained lock will be released after the block execution or its ttl (what will happen first);
@@ -1221,6 +1247,8 @@ def lock!(
   trace_sampling_percent: config['trace_sampling_percent'],
   trace_sampler: config['trace_sampler'],
   trace_sample_this: false,
+  trace_lock_names: config['trace_lock_names'],
+  trace_attributes: nil,
   &block
 )
 ```
@@ -1705,6 +1733,12 @@ rql.queued?("your_lock_name") # => true/false
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_lock_names` - (optional) `[Symbol]`
+    - the lock names in the span attributes: `:plain`, `:digest` or `:hidden` (see [Tracing Configuration](#tracing-configuration));
+    - pre-configured in `config['trace_lock_names']`;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - if you try to unlock non-existent lock you will receive `ok: true` result with operation timings
   and `:nothing_to_release` result factor inside;
 
@@ -1757,7 +1791,8 @@ rql.unlock("your_lock_name")
     ignored when `:acquirer_id` is passed: the acquirer id already contains its own identity;
   - `:logger`, `:instrumenter`, `:instrument`, `:log_sampling_enabled`, `:log_sampling_percent`, `:log_sampler`, `:log_sample_this`,
     `:instr_sampling_enabled`, `:instr_sampling_percent`, `:instr_sampler`, `:instr_sample_this`, `:tracer`,
-    `:trace_sampling_enabled`, `:trace_sampling_percent`, `:trace_sampler`, `:trace_sample_this` - (optional) - the same as for `#unlock`;
+    `:trace_sampling_enabled`, `:trace_sampling_percent`, `:trace_sampler`, `:trace_sample_this`, `:trace_lock_names`,
+    `:trace_attributes` - (optional) - the same as for `#unlock`;
 - returns `{ ok: true, result: { rel_time:, rel_key:, rel_acq_id:, lock_res: } }` (`lock_res` - `:released` or `:nothing_to_release`);
 - raises the `"redis_queued_locks.explicit_read_lock_release"` instrumentation event;
 
@@ -1864,6 +1899,9 @@ rql.unlock_read('report', acquirer_id: reader['acq_id'])
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -1965,6 +2003,9 @@ rql.clear_locks
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -2091,6 +2132,9 @@ rql.clear_current_locks
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -2198,6 +2242,9 @@ rql.release_locks_of(host_id: rql.current_host_id, acquirer_id: rql.current_acqu
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -2306,6 +2353,9 @@ rql.release_locks_of_acquirer("rql:acq:41478/4320/4340/4360/848818f09d8c3420")
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -2417,6 +2467,12 @@ rql.release_locks_of_host("rql:hst:41478/4320/4360/848818f09d8c3420")
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_lock_names` - (optional) `[Symbol]`
+    - the lock names in the span attributes: `:plain`, `:digest` or `:hidden` (see [Tracing Configuration](#tracing-configuration));
+    - pre-configured in `config['trace_lock_names']`;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns `{ ok: true, result: { extended_locks_count: Integer } }` when ttl is extended:
   - `extended_locks_count` - the number of locks whose TTL is extended: `1` for the write lock
     and for the read lock of the current acquirer, the number of extended read locks for `all_read_locks: true`;
@@ -2727,6 +2783,9 @@ Accepts:
 - `trace_sample_this` - (optional) `[Boolean]`
   - marks the method that everything should be traced despite the enabled trace sampling;
   - `false` by default;
+- `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+  - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+  - `nil` by default;
 
 Returns: `{ ok: true, result: { processed_queues: Set<String> } }` returns the set of processed lock request queues
 (write and read lock request queues);
@@ -2832,6 +2891,9 @@ rql.clear_dead_requests(dead_ttl: 60 * 60 * 1000, by_priority: true)
   - `trace_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
+  - `trace_attributes` - (optional) `[Hash<String,Any>,NilClass]`
+    - custom attributes of the span of the operation (String keys, recorded as is, see [Tracing](#tracing));
+    - `nil` by default;
 - returns `{ ok: true, result: { idx_key_cnt: Integer } }` (the number of indexed keys);
 
 ```ruby
@@ -4379,6 +4441,7 @@ A tracing layer is incapsulated in `tracer` object stored in [config](#configura
 RQL traces:
 - the lock acquirement, the hold of the lock (your block of code) and the lock release (`#lock`, `#lock!`, `#lock_series`, `#lock_series!`);
 - the lock auto extension: the exceptional outcomes of the lock keeper are the events of the hold span (see [Lock Auto Extending](#lock-auto-extending));
+  the ticks of the lock keeper are root spans linked to the hold spans (opt-in: `config['lock_keeper.trace_ticks']`);
 - the lock mutation operations (`#unlock`, `#unlock_read`, `#clear_locks`, `#clear_locks_of*`, `#clear_current_locks`, `#extend_lock_ttl`,
   `#clear_dead_requests`, `#reindex_locks`): one span per operation;
 - lock info queries (`#lock_info`, `#locks`, `#keys`, etc) and the swarm are not traced;
@@ -4394,17 +4457,22 @@ operation or nothing). See [Tracing Configuration](#tracing-configuration) secti
   - the spans of the `redis_queued_locks` tracer (with the version of the gem) of the global tracer provider (`OpenTelemetry.tracer_provider`), kind `:internal`;
   - a started span becomes the current one: the spans of your block of code and the Redis commands of the Redis instrumentation
     (`opentelemetry-instrumentation-redis`) are nested in it;
-  - attribute names get the `redis_queued_locks.` prefix (`lock_key` => `redis_queued_locks.lock_key`); Symbols are recorded as Strings,
-    `nil` values are not recorded, Strings that are not valid UTF-8 (binary lock names) are recorded inspected;
+  - RQL attribute names get the `redis_queued_locks.` prefix (`lock_key` => `redis_queued_locks.lock_key`), your custom attributes
+    (`trace_attributes:`) are recorded as they are; Symbols are recorded as Strings, `nil` values (and Arrays with them) are not recorded,
+    Strings that are not valid UTF-8 (binary lock names) are recorded inspected;
+  - the span of a lock keeper tick is a root span (a new trace) with the links to the hold spans of the extended locks;
   - an error that leaves the span is recorded as the `exception` event of the span with the error status;
 
 Your own tracer should provide the following methods:
 
 - `start_span(name, attributes)` - starts the span as the current one and returns its handle (an object of your tracer, `nil` when the span is not started);
+- `start_root_span(name, attributes, linked_spans)` - starts a root span (a new trace, out of the current one) linked to the given spans
+  (the handles of `start_span`) as the current one and returns its handle (the lock keeper thread: the span of a tick, `config['lock_keeper.trace_ticks']`);
 - `add_event(span, name, attributes)` - adds the event to the span (can be called from another thread: the lock keeper thread adds its events to the hold span);
 - `finish_span(span, attributes, error)` - adds the final attributes, records the error (the exception that leaves the span, `nil` otherwise)
   and finishes the span (it is not the current one anymore);
-- `name` - `string`; `attributes` - `hash<Symbol,String|Symbol|Integer|Float|Boolean|NilClass|Array<String|Integer>>`;
+- `name` - `string`; `attributes` - `hash<Symbol|String,String|Symbol|Integer|Float|Boolean|NilClass|Array<String|Integer>>` (read-only):
+  Symbol keys are the RQL attributes, String keys are your custom attributes (`trace_attributes:`, never the RQL names);
 
 ```ruby
 require 'opentelemetry/sdk'
@@ -4435,7 +4503,16 @@ rql.lock('my_lock', ttl: 5_000) { do_something }
   the block is a separate RQL operation with its own sampling decision (use `RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler`
   to follow the sampling decision of the current trace);
 - the successful lock auto extensions are not events: the hold span gets their number (`auto_extensions`);
-- lock names are recorded in the span attributes (lock keys): they leave your application with the traces;
+- lock names are recorded in the span attributes (lock keys) by default: they leave your application with the traces; `trace_lock_names: :digest`
+  records the digests of the lock keys (the same lock gives the same digest), `trace_lock_names: :hidden` records no lock keys
+  (`config['trace_lock_names']` or per call);
+- your custom attributes (`trace_attributes: { 'app.request_id' => '...' }`, String keys) are added to the root span of each RQL operation
+  (`redis_queued_locks.lock`, `redis_queued_locks.lock_series`, the span of a lock mutation operation), not to its children;
+  a Hash with other keys (Symbols would overwrite the RQL attributes) raises `RedisQueuedLocks::ArgumentError` (with or without tracing);
+- (`config['lock_keeper.trace_ticks'] = true`) a lock keeper tick that extends the locks of traced blocks of code is a root span
+  (`redis_queued_locks.lock_keeper.tick`, one per tracer of these blocks) linked to their hold spans: one tick extends the locks of many
+  blocks of code (a span can not be a child of all of them); the Redis commands of the tick are nested in it; the traces of long blocks
+  of code do not grow with their ticks (the hold span counts the extensions, `auto_extensions`); disabled by default: each tick is a trace;
 - spans are started and finished in the thread of the lock, some of them while the lock is held (the acquirement span after the obtaining,
   the hold span before the release): use a batching span processor (`OpenTelemetry::SDK::Trace::Export::BatchSpanProcessor`); a synchronous
   one (`SimpleSpanProcessor`) exports the spans inside your critical section and makes the lock hold longer (`hold_time` includes it); the
@@ -4461,7 +4538,8 @@ rql.lock('my_lock', ttl: 5_000) { do_something }
 # - tracing layer;
 # - RedisQueuedLocks::Tracing::OpenTelemetry: OpenTelemetry spans (the `opentelemetry-api` gem should be required in your app);
 # - you can provide your own tracer that should realize the `start_span(name, attributes)`,
-#   `add_event(span, name, attributes)` and `finish_span(span, attributes, error)` interface;
+#   `start_root_span(name, attributes, linked_spans)`, `add_event(span, name, attributes)` and
+#   `finish_span(span, attributes, error)` interface;
 # - disabled by default via `VoidTracer`;
 config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
 
@@ -4488,11 +4566,29 @@ config['trace_sampling_percent'] = 15
 # - RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler: follows the current OpenTelemetry trace;
 # - you can provide your own trace sampler that should realize `sampling_happened?(percent) => boolean` interface;
 config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler
+
+# (default: :plain)
+# - the lock names in the span attributes (`lock_key`, `lock_keys`, `lock_key_queue`, `failed_lock_key`):
+#   `:plain` (the lock keys), `:digest` (the first 16 hex characters of the SHA-256 digest of the lock key),
+#   `:hidden` (no lock keys);
+config['trace_lock_names'] = :plain
+
+# (default: false)
+# - the root spans of the lock keeper ticks linked to the hold spans of the extended locks (see "Semantics");
+config['lock_keeper.trace_ticks'] = false
 ```
 
 Each tracing option has its per-call keyword in the traced methods: `tracer:`, `trace_lock_try:` (`#lock`, `#lock!`, `#lock_series`,
 `#lock_series!`), `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` (trace this invocation
-despite the enabled trace sampling).
+despite the enabled trace sampling), `trace_lock_names:` (the methods with lock keys in the span attributes: `#lock`, `#lock!`,
+`#lock_series`, `#lock_series!`, `#unlock`, `#unlock_read`, `#extend_lock_ttl`); `trace_attributes:` (the custom attributes of the
+root span of the invocation) has no config default (`nil`, like `instrument:`); `config['lock_keeper.trace_ticks']` is client-wide
+(the lock keeper of the client).
+
+```ruby
+rql.lock('my_lock', trace_lock_names: :digest, trace_attributes: { 'app.request_id' => request_id }) { do_something }
+# => redis_queued_locks.lock: { "redis_queued_locks.lock_key" => "b342f241ea6ed293", "app.request_id" => "...", ... }
+```
 
 ---
 
@@ -4501,7 +4597,9 @@ despite the enabled trace sampling).
 <sup>\[[back to top](#tracing)\]</sup>
 
 Attribute names are the keys of the instrumentation payloads (see [Instrumentation Events](#instrumentation-events));
-"final attributes" are added when the span is finished.
+"final attributes" are added when the span is finished. The lock keys (`lock_key`, `lock_keys`, `lock_key_queue`, `failed_lock_key`)
+follow `trace_lock_names` (the keys, their digests or nothing); the root span of each operation gets your custom attributes
+(`trace_attributes:`).
 
 **`#lock` / `#lock!`**:
 
@@ -4556,6 +4654,15 @@ Attribute names are the keys of the instrumentation payloads (see [Instrumentati
 - `redis_queued_locks.clear_dead_requests` (`#clear_dead_requests`): `dead_ttl`; final attributes: `prc_queue_cnt`;
 - `redis_queued_locks.reindex_locks` (`#reindex_locks`): final attributes: `idx_key_cnt`;
 
+**Lock keeper ticks** (`config['lock_keeper.trace_ticks'] = true`, the blocks of code with `auto_extend: true`):
+
+- `redis_queued_locks.lock_keeper.tick` - a tick of the lock keeper thread that extends the locks of traced blocks of code: a root span
+  (a new trace) linked to the hold spans of these blocks (`redis_queued_locks.lock.hold`, `redis_queued_locks.lock_series.hold`),
+  one span per tracer of these blocks; the ticks of the blocks that are not traced (sampling) are not traced;
+  - attributes: `leases` (the blocks of code), `locks` (the locks to extend);
+  - final attributes: `extended_locks`, `lost_locks` (the locks that are not held by their acquirers anymore: expired, released or taken over),
+    or `error` (the class of the error of the extension commands: an attribute, not the error status: the lock keeper retries the extension);
+
 ---
 
 ## Roadmap
@@ -4596,7 +4703,6 @@ Attribute names are the keys of the instrumentation payloads (see [Instrumentati
   - Add `ignore timeout errors` ability (for debug purposes);
   - A special explicit documentation section that will explain and clarify which exceptions can be occured and what cases occurs them (at the moment such cases are explained inside the lock methods documentation that is not really convinient);
   - Renaming of some exceptions (such as `RedisQueuedLocks::TimedLockTimeoutError`) to make the related problem more quickly, faster and easier to understand;
-  - tracing: root spans of the lock keeper ticks linked to the hold spans of the extended locks; `trace_attributes:` option (custom span attributes, like `instrument:`); an option to hide lock names in span attributes;
   - `light mode`: an ability to work without any debug and instrumentation logic and data (totally reduced debugging and instrumenting possibilities, but better performance);
   - support for `Dragonfly` database backend (https://github.com/dragonflydb/dragonfly) (https://www.dragonflydb.io/);
   - (_research_) GVL-isolation for lock acquirement logic (try to bypass Ruby's "context-switching" in order to prevent any time-based affects on lock-acquirement logic);

@@ -7,7 +7,7 @@
 module RedisQueuedLocks::Tracing::VoidTracer
   class << self
     # @param name [String]
-    # @param attributes [Hash<Symbol,Any>]
+    # @param attributes [Hash<Symbol|String,Any>]
     # @return [NilClass]
     #
     # @api public
@@ -16,9 +16,20 @@ module RedisQueuedLocks::Tracing::VoidTracer
       nil
     end
 
+    # @param name [String]
+    # @param attributes [Hash<Symbol|String,Any>]
+    # @param linked_spans [Array<Any>]
+    # @return [NilClass]
+    #
+    # @api public
+    # @since 2.2.0
+    def start_root_span(name, attributes, linked_spans)
+      nil
+    end
+
     # @param span [Any]
     # @param name [String]
-    # @param attributes [Hash<Symbol,Any>]
+    # @param attributes [Hash<Symbol|String,Any>]
     # @return [void]
     #
     # @api public
@@ -26,7 +37,7 @@ module RedisQueuedLocks::Tracing::VoidTracer
     def add_event(span, name, attributes); end
 
     # @param span [Any]
-    # @param attributes [Hash<Symbol,Any>]
+    # @param attributes [Hash<Symbol|String,Any>]
     # @param error [Exception,NilClass]
     # @return [void]
     #

@@ -8,9 +8,9 @@
 # @since 2.2.0
 module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::TraceVisitor
   class << self
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param lock_span [Any,NilClass]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param rw_mode [Symbol] The held mode.
     # @param timed [Boolean]
     # @param auto_extend [Boolean]
@@ -35,7 +35,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param auto_extensions [Integer,NilClass]
     #   The number of the lock extensions by the lock keeper (`nil` without the auto extension).
@@ -53,9 +53,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::TraceVisitor
       }, error) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param lock_span [Any,NilClass]
-    # @param lock_key [String]
+    # @param lock_key [String,NilClass] The lock key of the attributes (`trace_lock_names`).
     # @param rw_mode [Symbol] The held mode.
     # @param release_strategy [Symbol]
     #   - `:expire` - the lock is released;
@@ -73,7 +73,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::TraceVisitor
       }) rescue nil
     end
 
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param decreased_ttl [Numeric,NilClass]
     #   The decreased ttl (`:decrease`, in milliseconds): the ttl is not changed when it is not

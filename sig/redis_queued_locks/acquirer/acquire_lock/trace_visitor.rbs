@@ -7,7 +7,7 @@ module RedisQueuedLocks
         def self.start_lock: (
           RQL::tracerObj tracer,
           bool trace_sampled,
-          String lock_key,
+          String? lock_key,
           RQL::readWriteMode rw_mode,
           Integer priority,
           Integer ttl,
@@ -21,7 +21,8 @@ module RedisQueuedLocks
           bool auto_extend,
           String acq_id,
           String hst_id,
-          bool lock_index_enabled
+          bool lock_index_enabled,
+          Hash[String, untyped]? trace_attributes
         ) -> untyped?
 
         def self.finish_lock: (
@@ -38,7 +39,7 @@ module RedisQueuedLocks
         def self.start_lock_acquirement: (
           RQL::tracerObj tracer,
           untyped? lock_span,
-          String lock_key,
+          String? lock_key,
           RQL::readWriteMode rw_mode,
           Integer priority
         ) -> untyped?
@@ -57,7 +58,7 @@ module RedisQueuedLocks
           RQL::tracerObj tracer,
           untyped? acq_span,
           bool trace_lock_try,
-          String lock_key,
+          String? lock_key,
           Integer tries,
           Integer reentrant_retries
         ) -> untyped?
@@ -72,14 +73,14 @@ module RedisQueuedLocks
         def self.dead_score_reached__reset_acquirer_position: (
           RQL::tracerObj tracer,
           untyped? span,
-          String lock_key,
+          String? lock_key,
           Integer priority
         ) -> void
 
         def self.lock_try_failed: (
           RQL::tracerObj tracer,
           untyped? span,
-          String lock_key,
+          String? lock_key,
           Integer tries,
           Integer reentrant_retries,
           Symbol result
@@ -88,21 +89,21 @@ module RedisQueuedLocks
         def self.reentrant_lock_is_changed: (
           RQL::tracerObj tracer,
           untyped? span,
-          String lock_key,
+          String? lock_key,
           Integer reentrant_retries
         ) -> void
 
         def self.lock_acquirement_timeout: (
           RQL::tracerObj tracer,
           untyped? span,
-          String lock_key,
+          String? lock_key,
           Integer? timeout
         ) -> void
 
         def self.start_lock_dequeue: (
           RQL::tracerObj tracer,
           untyped? acq_span,
-          String lock_key,
+          String? lock_key,
           RQL::readWriteMode rw_mode,
           bool unconfirmed_lock
         ) -> untyped?

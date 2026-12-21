@@ -330,10 +330,15 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Tracing (`#15`, overview "Tracing", `logic.md#16`): spans/events of `AcquireLock`, `LockSeries`, `LockKeeper` only through the
   `TraceVisitor`s; a mutation operation without its span (named after its event, around the `fully_*` call, finished in
   `ensure` with the error that leaves it); spans finished out of the reverse start order (OpenTelemetry context `detach` is
-  LIFO); a keeper span per tick or a span started in the keeper thread; an error status for a failure result or an internal
-  timeout (`RedisQueuedLocks::Exception`); `rescue Exception` around user code to capture the error; attribute Hashes built
-  before the guard (an allocation without a span); a tracer call outside `rescue nil`/`run_non_critical`; a `Client` method
-  that changes keys without `tracer:`/`trace_*` keywords; a new span/event/attribute missing in README `### Trace Spans`.
+  LIFO); a span of the keeper thread other than the opt-in tick root spans (`lock_keeper.trace_ticks`: one per tracer of the
+  traced leases of the tick, linked to their hold spans, finished in reverse order in an `ensure`, a tick only with a traced
+  due lease); an error status for a failure result, an internal timeout (`RedisQueuedLocks::Exception`) or a failed tick (an
+  attribute); `rescue Exception` around user code to capture the error; attribute Hashes built before the guard (an
+  allocation without a span); a lock key attribute that bypasses `trace_lock_names` (`Tracing.lock_key_attribute`/
+  `lock_keys_attribute`, computed once per operation, only when traced); `trace_attributes` merged into a child span or not
+  validated without tracing; a tracer call outside `rescue nil`/`run_non_critical`; a `Client` method that changes keys
+  without `tracer:`/`trace_*` keywords (`trace_attributes:`, `trace_lock_names:` where its span has lock keys); a new
+  span/event/attribute missing in README `### Trace Spans`.
 - Event names and payload keys are public API: no rename/removal without the user's request; no new event on
   the default write success path (`#13`); new or changed log keys/payload keys go to README `## Logging` /
   `### Instrumentation Events` and CHANGELOG (`#14`).

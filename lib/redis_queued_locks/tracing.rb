@@ -7,18 +7,24 @@
 # - `start_span(name, attributes)`: starts a span as the current one (its children and the
 #   commands of the Redis instrumentation are nested in it) and returns its handle (an object of
 #   the tracer, `nil` when the span is not started);
+# - `start_root_span(name, attributes, linked_spans)`: starts a root span (a new trace, out of the
+#   current one) linked to the given spans (handles of `start_span`) as the current one and returns
+#   its handle (the lock keeper thread: the span of a tick linked to the hold spans of its locks);
 # - `add_event(span, name, attributes)`: adds an event to the span (it may be called by another
 #   thread: the lock keeper thread reports to the span of the block of code);
 # - `finish_span(span, attributes, error)`: adds the final attributes, records the error (an
 #   exception that leaves the span, `nil` otherwise) and finishes the span (it is not the current
 #   one anymore);
-# Attributes are Hashes with Symbol keys and the values of the instrumentation payloads (String,
-# Symbol, Integer, Float, Boolean, `nil`, Arrays of Strings or Integers): the tracer converts them
-# (see `RedisQueuedLocks::Tracing::OpenTelemetry`).
+# Attributes are Hashes with the values of the instrumentation payloads (String, Symbol, Integer,
+# Float, Boolean, `nil`, Arrays of Strings or Integers): Symbol keys are the RQL attributes (the
+# keys of the instrumentation payloads), String keys are the custom attributes of the
+# `trace_attributes:` option (the names of your application, recorded as is); the tracer converts
+# them (see `RedisQueuedLocks::Tracing::OpenTelemetry`). The attribute Hashes are read-only.
 #
 # @api public
 # @since 2.2.0
 module RedisQueuedLocks::Tracing
+  require 'digest'
   require_relative 'tracing/void_tracer'
   require_relative 'tracing/sampler'
   require_relative 'tracing/open_telemetry'
@@ -30,6 +36,15 @@ module RedisQueuedLocks::Tracing
   # @api private
   # @since 2.2.0
   NO_ATTRIBUTES = {}.freeze # steep:ignore
+
+  # The length of the lock key digest in the span attributes (`trace_lock_names: :digest`): the
+  # first hex characters of the SHA-256 digest of the lock key.
+  #
+  # @return [Integer]
+  #
+  # @api private
+  # @since 2.2.0
+  LOCK_KEY_DIGEST_LENGTH = 16
 
   class << self
     # The sampling decision of the operation (computed once per operation, like the log and the
@@ -57,6 +72,90 @@ module RedisQueuedLocks::Tracing
       trace_sampler.sampling_happened?(trace_sampling_percent)
     end
 
+    # The value of a lock key (a lock key or a lock request queue key) in the span attributes:
+    # - `:plain` - the key itself;
+    # - `:digest` - the first `LOCK_KEY_DIGEST_LENGTH` hex characters of the SHA-256 digest of the
+    #   key (`Digest::SHA256.hexdigest(lock_key)[0, 16]`): the same key gives the same digest, the
+    #   lock name does not leave your application;
+    # - `:hidden` - `nil` (the OpenTelemetry tracer drops the attribute);
+    #
+    # @param lock_key [String]
+    # @param trace_lock_names [Symbol] `:plain`, `:digest` or `:hidden`.
+    # @return [String,NilClass]
+    #
+    # @api private
+    # @since 2.2.0
+    def lock_key_attribute(lock_key, trace_lock_names)
+      case trace_lock_names
+      when :plain then lock_key
+      when :digest then Digest::SHA256.hexdigest(lock_key)[0, LOCK_KEY_DIGEST_LENGTH]
+      when :hidden then nil
+      end
+    end
+
+    # The values of the lock keys of a lock series in the span attributes (see
+    # `#lock_key_attribute`): the keys themselves (`:plain`), their digests (`:digest`) or `nil`
+    # (`:hidden`: no attribute).
+    #
+    # @param lock_keys [Array<String>]
+    # @param trace_lock_names [Symbol] `:plain`, `:digest` or `:hidden`.
+    # @return [Array<String>,NilClass]
+    #
+    # @api private
+    # @since 2.2.0
+    def lock_keys_attribute(lock_keys, trace_lock_names)
+      case trace_lock_names
+      when :plain then lock_keys
+      when :digest
+        lock_keys.map do |lock_key|
+          Digest::SHA256.hexdigest(lock_key)[0, LOCK_KEY_DIGEST_LENGTH] #: String
+        end
+      when :hidden then nil
+      end
+    end
+
+    # A per-call `trace_lock_names` option (the same values as `config['trace_lock_names']`).
+    #
+    # @param trace_lock_names [Symbol]
+    # @return [void]
+    #
+    # @raise [RedisQueuedLocks::ArgumentError]
+    #
+    # @api private
+    # @since 2.2.0
+    def validate_lock_names!(trace_lock_names)
+      case trace_lock_names
+      when :plain, :digest, :hidden then return
+      end
+
+      raise(
+        RedisQueuedLocks::ArgumentError,
+        "`:trace_lock_names` argument should be `:plain`, `:digest` or `:hidden`, " \
+        "got #{trace_lock_names.inspect}."
+      )
+    end
+
+    # A per-call `trace_attributes` option: `nil` or a Hash with String keys (the custom attributes
+    # never overwrite the RQL attributes, whose keys are Symbols).
+    #
+    # @param trace_attributes [Hash<String,Any>,NilClass,Any]
+    # @return [void]
+    #
+    # @raise [RedisQueuedLocks::ArgumentError]
+    #
+    # @api private
+    # @since 2.2.0
+    def validate_attributes!(trace_attributes)
+      return if trace_attributes == nil
+      return if trace_attributes.is_a?(::Hash) && trace_attributes.each_key.all?(::String)
+
+      raise(
+        RedisQueuedLocks::ArgumentError,
+        "`:trace_attributes` argument should be nil or a Hash with String keys, " \
+        "got #{trace_attributes.inspect}."
+      )
+    end
+
     # @param sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
     # @return [Boolean]
     #
@@ -81,12 +180,15 @@ module RedisQueuedLocks::Tracing
       else
         # NOTE: required method signatures:
         #   - start_span(name, attributes);
+        #   - start_root_span(name, attributes, linked_spans);
         #   - add_event(span, name, attributes);
         #   - finish_span(span, attributes, error);
         tracer.respond_to?(:start_span) &&
+          tracer.respond_to?(:start_root_span) &&
           tracer.respond_to?(:add_event) &&
           tracer.respond_to?(:finish_span) &&
           positional_signature?(tracer.method(:start_span), 2) &&
+          positional_signature?(tracer.method(:start_root_span), 3) &&
           positional_signature?(tracer.method(:add_event), 3) &&
           positional_signature?(tracer.method(:finish_span), 3)
       end

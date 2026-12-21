@@ -16,7 +16,19 @@ module OpenTelemetry
       def tracer: (?String? name, ?String? version) -> Tracer
     end
 
+    class Link
+      def initialize: (SpanContext span_context, ?Hash[String, untyped]? attributes) -> void
+    end
+
     class Tracer
+      def start_root_span: (
+        String name,
+        ?attributes: Hash[String, untyped]?,
+        ?links: Array[Link]?,
+        ?start_timestamp: untyped,
+        ?kind: Symbol?
+      ) -> Span
+
       def start_span: (
         String name,
         ?with_parent: Context?,

@@ -8,7 +8,7 @@ module RedisQueuedLocks
           def self.start_lock_hold: (
             RQL::tracerObj tracer,
             untyped? lock_span,
-            String lock_key,
+            String? lock_key,
             RQL::readWriteMode rw_mode,
             bool timed,
             bool auto_extend,
@@ -27,7 +27,7 @@ module RedisQueuedLocks
           def self.start_lock_release: (
             RQL::tracerObj tracer,
             untyped? lock_span,
-            String lock_key,
+            String? lock_key,
             RQL::readWriteMode rw_mode,
             Symbol release_strategy,
             bool owner_checked

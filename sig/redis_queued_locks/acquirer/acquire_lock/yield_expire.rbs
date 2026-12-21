@@ -39,7 +39,8 @@ module RedisQueuedLocks
           RQL::instrObj instrumenter,
           untyped? instrument,
           RQL::tracerObj tracer,
-          untyped? lock_span
+          untyped? lock_span,
+          String? trace_lock_key
         ) ?{ (?) -> untyped } -> untyped?
 
         private
