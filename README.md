@@ -10,7 +10,7 @@ In addition to the classic `queued` (FIFO) strategy RQL supports `random` (RANDO
 
 Supports `Read`/`Write` locks, `Reentrant` locks, **[lock auto extending](#lock-auto-extending)** and [lock request prioritization](#lock-request-prioritization).
 
-Provides flexible invocation flow, parametrized limits (lock request ttl, lock ttl, queue ttl, lock attempts limit, fast failing, etc), **zombie locks elimination**, **[lock indexing](#lock-index)**, logging and instrumentation (and much more).
+Provides flexible invocation flow, parametrized limits (lock request ttl, lock ttl, queue ttl, lock attempts limit, fast failing, etc), **zombie locks elimination**, **[lock indexing](#lock-index)**, logging, instrumentation and **[tracing](#tracing)** (OpenTelemetry) (and much more).
 
 ---
 
@@ -109,6 +109,9 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
     - ["redis_queued_locks.extend_lock_ttl"](#redis_queued_locksextend_lock_ttl)
     - ["redis_queued_locks.clear_dead_requests"](#redis_queued_locksclear_dead_requests)
     - ["redis_queued_locks.reindex_locks"](#redis_queued_locksreindex_locks)
+- [Tracing](#tracing)
+  - [Tracing Configuration](#tracing-configuration)
+  - [Trace Spans](#trace-spans)
 - [Roadmap](#roadmap)
 - [Build and Develop](#build-and-develop)
 - [Contributing](#contributing)
@@ -125,6 +128,7 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
 - Redis Protocol: `RESP3`;
 - gem `redis-client`: `~> 0.20`;
 - Ruby: `>= 4.0`;
+- (optional) gem `opentelemetry-api`: `~> 1.0` (required by your application for the [OpenTelemetry tracer](#tracing));
 
 ---
 
@@ -565,6 +569,44 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   # - you can provide your own log sampler with bettter algorithm that should realize
   #   `sampling_happened?(percent) => boolean` interface (see `RedisQueuedLocks::Instrument::Sampler` for example);
   config['instr_sampler'] = RedisQueuedLocks::Instrument::Sampler
+
+  # (default: RedisQueuedLocks::Tracing::VoidTracer)
+  # - the tracer of the RQL spans: the lock acquirement, hold and release (`#lock`, `#lock_series`), the lock auto extension
+  #   events and the lock mutation operations (`#unlock`, `#clear_locks`, `#extend_lock_ttl`, etc) (see "Tracing");
+  # - RedisQueuedLocks::Tracing::VoidTracer: no tracing (no spans, no sampling decisions);
+  # - RedisQueuedLocks::Tracing::OpenTelemetry: OpenTelemetry spans (the `opentelemetry-api` gem should be required in your app);
+  # - you can provide your own tracer that should realize the following interface:
+  #   - `start_span(name, attributes) => span` (starts the span as the current one, `nil` when the span is not started);
+  #   - `add_event(span, name, attributes) => void` (can be called from another thread: the lock keeper thread);
+  #   - `finish_span(span, attributes, error) => void` (the final attributes, the error that leaves the span or `nil`);
+  config['tracer'] = RedisQueuedLocks::Tracing::VoidTracer
+
+  # (default: false)
+  # - adds the span of each attempt of the lock acquirement (`redis_queued_locks.lock.try`,
+  #   `redis_queued_locks.lock_series.try`) with the `lock_obstacle` event (what blocks the attempt);
+  config['trace_lock_try'] = false
+
+  # (default: false)
+  # - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+  # - disabled by default;
+  # - works in tandem with <config['trace_sampling_percent']> and <config['trace_sampler']> configs;
+  config['trace_sampling_enabled'] = false
+
+  # (default: 15)
+  # - the percent of cases that should be traced;
+  # - take an effect when <config['trace_sampling_enabled']> is true;
+  # - works in tandem with <config['trace_sampling_enabled']> and <config['trace_sampler']> configs;
+  config['trace_sampling_percent'] = 15
+
+  # (default: RedisQueuedLocks::Tracing::Sampler)
+  # - the sampler that decides should be RQL case traced or not (one decision per RQL operation: all spans of it or nothing);
+  # - works in tandem with <config['trace_sampling_enabled']> and <config['trace_sampling_percent']> configs;
+  # - RedisQueuedLocks::Tracing::Sampler: the same percent-based algorithm as the log and instrumentation samplers;
+  # - RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler: follows the sampling decision of the current
+  #   OpenTelemetry trace (RQL operations inside a sampled trace are traced, inside a not sampled one - are not),
+  #   the configured percent is used for RQL operations without a trace;
+  # - you can provide your own trace sampler that should realize `sampling_happened?(percent) => boolean` interface;
+  config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler
 end
 ```
 
@@ -660,6 +702,12 @@ def lock(
   instr_sampling_percent: config['instr_sampling_percent'],
   instr_sampler: config['instr_sampler'],
   instr_sample_this: false,
+  tracer: config['tracer'],
+  trace_lock_try: config['trace_lock_try'],
+  trace_sampling_enabled: config['trace_sampling_enabled'],
+  trace_sampling_percent: config['trace_sampling_percent'],
+  trace_sampler: config['trace_sampler'],
+  trace_sample_this: false,
   &block
 )
 ```
@@ -869,6 +917,27 @@ def lock(
 - `instr_sample_this` - (optional) `[Boolean]`
   - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
   - makes sense when instrumentation sampling is enabled;
+  - `false` by default;
+- `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+  - the tracer of the spans of the lock acquirement, hold and release (see [Tracing](#tracing));
+  - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+  - pre-configured in `config['tracer']`;
+- `trace_lock_try` - (optional) `[Boolean]`
+  - should be each attempt of the lock acquirement traced (a span per attempt with its lock obstacle) or not;
+  - pre-configured in `config['trace_lock_try']`;
+- `trace_sampling_enabled` - (optional) `[Boolean]`
+  - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+  - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+  - pre-configured in `config['trace_sampling_enabled']`;
+- `trace_sampling_percent` - (optional) `[Integer]`
+  - the percent of cases that should be traced;
+  - take an effect when `trace_sampling_enabled` is true;
+  - pre-configured in `config['trace_sampling_percent']`;
+- `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+  - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+  - pre-configured in `config['trace_sampler']`;
+- `trace_sample_this` - (optional) `[Boolean]`
+  - marks the method that everything should be traced despite the enabled trace sampling;
   - `false` by default;
 - `block` - (optional) `[Block]`
   - A block of code that should be executed after the successfully acquired lock.
@@ -1146,6 +1215,12 @@ def lock!(
   instr_sampling_percent: config['instr_sampling_percent'],
   instr_sampler: config['instr_sampler'],
   instr_sample_this: false,
+  tracer: config['tracer'],
+  trace_lock_try: config['trace_lock_try'],
+  trace_sampling_enabled: config['trace_sampling_enabled'],
+  trace_sampling_percent: config['trace_sampling_percent'],
+  trace_sampler: config['trace_sampler'],
+  trace_sample_this: false,
   &block
 )
 ```
@@ -1612,6 +1687,24 @@ rql.queued?("your_lock_name") # => true/false
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
     - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
+    - `false` by default;
 - if you try to unlock non-existent lock you will receive `ok: true` result with operation timings
   and `:nothing_to_release` result factor inside;
 
@@ -1663,7 +1756,8 @@ rql.unlock("your_lock_name")
   - `:identity` - (optional) `[String]` - the same identity as for `#lock` (`uniq_identity` by default);
     ignored when `:acquirer_id` is passed: the acquirer id already contains its own identity;
   - `:logger`, `:instrumenter`, `:instrument`, `:log_sampling_enabled`, `:log_sampling_percent`, `:log_sampler`, `:log_sample_this`,
-    `:instr_sampling_enabled`, `:instr_sampling_percent`, `:instr_sampler`, `:instr_sample_this` - (optional) - the same as for `#unlock`;
+    `:instr_sampling_enabled`, `:instr_sampling_percent`, `:instr_sampler`, `:instr_sample_this`, `:tracer`,
+    `:trace_sampling_enabled`, `:trace_sampling_percent`, `:trace_sampler`, `:trace_sample_this` - (optional) - the same as for `#unlock`;
 - returns `{ ok: true, result: { rel_time:, rel_key:, rel_acq_id:, lock_res: } }` (`lock_res` - `:released` or `:nothing_to_release`);
 - raises the `"redis_queued_locks.explicit_read_lock_release"` instrumentation event;
 
@@ -1752,6 +1846,24 @@ rql.unlock_read('report', acquirer_id: reader['acq_id'])
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
     - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
+    - `false` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -1834,6 +1946,24 @@ rql.clear_locks
   - `instr_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
@@ -1943,6 +2073,24 @@ rql.clear_current_locks
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
     - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
+    - `false` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
   - result data:
@@ -2031,6 +2179,24 @@ rql.release_locks_of(host_id: rql.current_host_id, acquirer_id: rql.current_acqu
   - `instr_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
@@ -2121,6 +2287,24 @@ rql.release_locks_of_acquirer("rql:acq:41478/4320/4340/4360/848818f09d8c3420")
   - `instr_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
 - returns:
   - `[Hash<Symbol,Numeric>]` - Format: `{ ok: true, result: Hash<Symbol,Numeric> }`;
@@ -2214,6 +2398,24 @@ rql.release_locks_of_host("rql:hst:41478/4320/4360/848818f09d8c3420")
   - `instr_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
 - returns `{ ok: true, result: { extended_locks_count: Integer } }` when ttl is extended:
   - `extended_locks_count` - the number of locks whose TTL is extended: `1` for the write lock
@@ -2507,6 +2709,24 @@ Accepts:
   - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
   - makes sense when instrumentation sampling is enabled;
   - `false` by default;
+- `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+  - the tracer of the span of the operation (see [Tracing](#tracing));
+  - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+  - pre-configured in `config['tracer']`;
+- `trace_sampling_enabled` - (optional) `[Boolean]`
+  - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+  - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+  - pre-configured in `config['trace_sampling_enabled']`;
+- `trace_sampling_percent` - (optional) `[Integer]`
+  - the percent of cases that should be traced;
+  - take an effect when `trace_sampling_enabled` is true;
+  - pre-configured in `config['trace_sampling_percent']`;
+- `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+  - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+  - pre-configured in `config['trace_sampler']`;
+- `trace_sample_this` - (optional) `[Boolean]`
+  - marks the method that everything should be traced despite the enabled trace sampling;
+  - `false` by default;
 
 Returns: `{ ok: true, result: { processed_queues: Set<String> } }` returns the set of processed lock request queues
 (write and read lock request queues);
@@ -2593,6 +2813,24 @@ rql.clear_dead_requests(dead_ttl: 60 * 60 * 1000, by_priority: true)
   - `instr_sample_this` - (optional) `[Boolean]`
     - marks the method that everything should be instrumneted despite the enabled instrumentation sampling;
     - makes sense when instrumentation sampling is enabled;
+    - `false` by default;
+  - `tracer` - (optional) `[#start_span,#add_event,#finish_span]`
+    - the tracer of the span of the operation (see [Tracing](#tracing));
+    - `RedisQueuedLocks::Tracing::VoidTracer` (no tracing) by default;
+    - pre-configured in `config['tracer']`;
+  - `trace_sampling_enabled` - (optional) `[Boolean]`
+    - enables **trace sampling**: only the configured percent of RQL cases will be traced;
+    - works in tandem with `trace_sampling_percent` and `trace_sampler` options;
+    - pre-configured in `config['trace_sampling_enabled']`;
+  - `trace_sampling_percent` - (optional) `[Integer]`
+    - the percent of cases that should be traced;
+    - take an effect when `trace_sampling_enabled` is true;
+    - pre-configured in `config['trace_sampling_percent']`;
+  - `trace_sampler` - (optional) `[#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]`
+    - the sampler that decides should be RQL case traced or not (see [Tracing](#tracing));
+    - pre-configured in `config['trace_sampler']`;
+  - `trace_sample_this` - (optional) `[Boolean]`
+    - marks the method that everything should be traced despite the enabled trace sampling;
     - `false` by default;
 - returns `{ ok: true, result: { idx_key_cnt: Integer } }` (the number of indexed keys);
 
@@ -4130,6 +4368,196 @@ Detalized event semantics and payload structure:
 
 ---
 
+## Tracing
+
+<sup>\[[back to top](#table-of-contents)\]</sup>
+
+- [Tracing Configuration](#tracing-configuration)
+- [Trace Spans](#trace-spans)
+
+A tracing layer is incapsulated in `tracer` object stored in [config](#configuration) (`RedisQueuedLocks::Client#config['tracer']`).
+RQL traces:
+- the lock acquirement, the hold of the lock (your block of code) and the lock release (`#lock`, `#lock!`, `#lock_series`, `#lock_series!`);
+- the lock auto extension: the exceptional outcomes of the lock keeper are the events of the hold span (see [Lock Auto Extending](#lock-auto-extending));
+- the lock mutation operations (`#unlock`, `#unlock_read`, `#clear_locks`, `#clear_locks_of*`, `#clear_current_locks`, `#extend_lock_ttl`,
+  `#clear_dead_requests`, `#reindex_locks`): one span per operation;
+- lock info queries (`#lock_info`, `#locks`, `#keys`, etc) and the swarm are not traced;
+
+Tracing can be **sampled** like logging and instrumentation: the sampling decision is made once per RQL operation (all spans of the
+operation or nothing). See [Tracing Configuration](#tracing-configuration) section for details.
+
+**RQL** provides two tracers:
+
+- `RedisQueuedLocks::Tracing::VoidTracer` - the tracer that does nothing (no spans, no sampling decisions), used by default;
+- `RedisQueuedLocks::Tracing::OpenTelemetry` - **OpenTelemetry** tracer (RQL has no dependency on OpenTelemetry: the `opentelemetry-api`
+  gem should be required in your application, the SDK and the exporters are configured by your application):
+  - the spans of the `redis_queued_locks` tracer (with the version of the gem) of the global tracer provider (`OpenTelemetry.tracer_provider`), kind `:internal`;
+  - a started span becomes the current one: the spans of your block of code and the Redis commands of the Redis instrumentation
+    (`opentelemetry-instrumentation-redis`) are nested in it;
+  - attribute names get the `redis_queued_locks.` prefix (`lock_key` => `redis_queued_locks.lock_key`); Symbols are recorded as Strings,
+    `nil` values are not recorded, Strings that are not valid UTF-8 (binary lock names) are recorded inspected;
+  - an error that leaves the span is recorded as the `exception` event of the span with the error status;
+
+Your own tracer should provide the following methods:
+
+- `start_span(name, attributes)` - starts the span as the current one and returns its handle (an object of your tracer, `nil` when the span is not started);
+- `add_event(span, name, attributes)` - adds the event to the span (can be called from another thread: the lock keeper thread adds its events to the hold span);
+- `finish_span(span, attributes, error)` - adds the final attributes, records the error (the exception that leaves the span, `nil` otherwise)
+  and finishes the span (it is not the current one anymore);
+- `name` - `string`; `attributes` - `hash<Symbol,String|Symbol|Integer|Float|Boolean|NilClass|Array<String|Integer>>`;
+
+```ruby
+require 'opentelemetry/sdk'
+
+OpenTelemetry::SDK.configure do |c|
+  c.use 'OpenTelemetry::Instrumentation::Redis' # (optional) the spans of the Redis commands
+end
+
+rql = RedisQueuedLocks::Client.new(redis_client) do |config|
+  config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+end
+
+rql.lock('my_lock', ttl: 5_000) { do_something }
+# =>
+# redis_queued_locks.lock
+# ├── redis_queued_locks.lock.acquire
+# │   └── redis_queued_locks.lock.try (`trace_lock_try: true`: a span per attempt)
+# ├── redis_queued_locks.lock.hold
+# │   └── (the spans of `do_something`)
+# └── redis_queued_locks.lock.release
+```
+
+**Semantics**:
+- the error status: only an exception that leaves RQL (an error of your block of code, a Redis error, the errors of `#lock!`/`#lock_series!`);
+  a failed lock acquirement with a result (`{ ok: false, result: :fail_fast_no_try }`, `:timeout_reached`, ...) is not an error:
+  the spans get the `acquired: false` and `result` attributes;
+- the hold span is the parent of the spans of your block of code (they are nested in the trace of the lock); a `lock` invocation inside
+  the block is a separate RQL operation with its own sampling decision (use `RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler`
+  to follow the sampling decision of the current trace);
+- the successful lock auto extensions are not events: the hold span gets their number (`auto_extensions`);
+- lock names are recorded in the span attributes (lock keys): they leave your application with the traces;
+- spans are started and finished in the thread of the lock, some of them while the lock is held (the acquirement span after the obtaining,
+  the hold span before the release): use a batching span processor (`OpenTelemetry::SDK::Trace::Export::BatchSpanProcessor`); a synchronous
+  one (`SimpleSpanProcessor`) exports the spans inside your critical section and makes the lock hold longer (`hold_time` includes it); the
+  operation times of the release/cleanup operations (`rel_time`, `ext_time`, `idx_time`) never include the span finishing;
+- (limitation) the lock keeper thread reports its events asynchronously: an event at the very end of the block can come after the hold span
+  is finished (OpenTelemetry ignores it); an asynchronous exception (`Timeout`, `Thread#raise`) that interrupts the start or the finishing of
+  a span can leave the span unfinished and its context attached (the next spans of the thread/fiber get it as their parent);
+
+---
+
+### Tracing Configuration
+
+<sup>\[[back to top](#tracing)\]</sup>
+
+**NOTICE**: tracing can be sampled via:
+- `config['trace_sampling_enabled'] = true` (**false** by default);
+- `config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler` (used by default);
+- `config['trace_sampler'] = RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler`: RQL operations inside a sampled OpenTelemetry
+  trace are traced, inside a not sampled one - are not, RQL operations without a trace are traced with the configured percent;
+
+```ruby
+# (default: RedisQueuedLocks::Tracing::VoidTracer)
+# - tracing layer;
+# - RedisQueuedLocks::Tracing::OpenTelemetry: OpenTelemetry spans (the `opentelemetry-api` gem should be required in your app);
+# - you can provide your own tracer that should realize the `start_span(name, attributes)`,
+#   `add_event(span, name, attributes)` and `finish_span(span, attributes, error)` interface;
+# - disabled by default via `VoidTracer`;
+config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+
+# (default: false)
+# - adds the span of each attempt of the lock acquirement with the `lock_obstacle` event (what blocks the attempt);
+config['trace_lock_try'] = false
+
+# (default: false)
+# - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+# - disabled by default;
+# - works in tandem with <config['trace_sampling_percent']> and <config['trace_sampler']> configs;
+config['trace_sampling_enabled'] = false
+
+# (default: 15)
+# - the percent of cases that should be traced;
+# - take an effect when <config['trace_sampling_enabled']> is true;
+# - works in tandem with <config['trace_sampling_enabled']> and <config['trace_sampler']> configs;
+config['trace_sampling_percent'] = 15
+
+# (default: RedisQueuedLocks::Tracing::Sampler)
+# - the sampler that decides should be RQL case traced or not;
+# - works in tandem with <config['trace_sampling_enabled']> and <config['trace_sampling_percent']> configs;
+# - RedisQueuedLocks::Tracing::Sampler: the same percent-based algorithm as the log and instrumentation samplers;
+# - RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler: follows the current OpenTelemetry trace;
+# - you can provide your own trace sampler that should realize `sampling_happened?(percent) => boolean` interface;
+config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler
+```
+
+Each tracing option has its per-call keyword in the traced methods: `tracer:`, `trace_lock_try:` (`#lock`, `#lock!`, `#lock_series`,
+`#lock_series!`), `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` (trace this invocation
+despite the enabled trace sampling).
+
+---
+
+### Trace Spans
+
+<sup>\[[back to top](#tracing)\]</sup>
+
+Attribute names are the keys of the instrumentation payloads (see [Instrumentation Events](#instrumentation-events));
+"final attributes" are added when the span is finished.
+
+**`#lock` / `#lock!`**:
+
+- `redis_queued_locks.lock` - the lock invocation (the root span of the lock);
+  - attributes: `lock_key`, `rw_mode` (requested), `priority`, `ttl`, `queue_ttl`, `timeout`, `retry_count`, `fail_fast`, `access_strategy`,
+    `conflict_strategy`, `timed`, `auto_extend`, `acq_id`, `hst_id`, `lock_index_enabled`;
+  - final attributes: `acquired`, `result` (the obtaining process of the obtained lock: `:lock_obtaining`, `:conflict_work_through`,
+    `:extendable_conflict_work_through`; the failure otherwise: `:fail_fast_no_try`, `:timeout_reached`, `:retry_limit_reached`, ...),
+    `tries`, `acq_time` (ms), `hold_time` (ms, a block is passed);
+- `redis_queued_locks.lock.acquire` - the lock acquirement (a child of `redis_queued_locks.lock`);
+  - attributes: `lock_key`, `rw_mode`, `priority`; final attributes: `acquired`, `result`, `tries`;
+  - events: `lock_try_failed` (`lock_key`, `try_number`, `result`), `dead_score_reached__reset_acquirer_position` (`lock_key`, `priority`),
+    `reentrant_lock_is_changed` (`lock_key`, `reentrant_retries`), `lock_acquirement_timeout` (`lock_key`, `timeout`),
+    `dead_requests_dropped` (`lock_key`, `dead_acq_ids`, `dead_priorities`: the dead lock requests dropped by the attempt;
+    the event of the attempt span with `trace_lock_try`);
+- `redis_queued_locks.lock.try` - (`trace_lock_try`) an attempt of the lock acquirement (a child of `redis_queued_locks.lock.acquire`);
+  - attributes: `lock_key`, `try_number`, `retry_attempt`; final attributes: `result` (`:interrupted` for an attempt interrupted
+    by the acquirement timeout);
+  - events: `lock_obstacle` (`lock_key`, `obstacle`, `first_acq_id_in_queue`, `first_priority_in_queue`, `ahead_acq_id`, `ahead_priority`,
+    `lock_obtainer`), `dead_requests_dropped`;
+- `redis_queued_locks.lock.dequeue` - the lock request is dropped from the lock queue after the failed acquirement
+  (a child of `redis_queued_locks.lock.acquire`);
+  - attributes: `lock_key`, `rw_mode`, `unconfirmed_lock` (the lock obtained by the interrupted attempt is released);
+- `redis_queued_locks.lock.hold` - (a block is passed) your block of code under the lock (a child of `redis_queued_locks.lock`,
+  the parent of the spans of the block);
+  - attributes: `lock_key`, `rw_mode` (held), `timed`, `auto_extend`, `max_hold_time_during_auto_extend` (`auto_extend`);
+  - final attributes (`auto_extend`): `auto_extensions` (the number of the lock auto extensions), `lock_lost`, `hold_limit_reached`;
+  - events (`auto_extend`, from the lock keeper thread and `LockLease#hold_for`): `lock_auto_extension_failed` (`lock_key`, `rw_mode`,
+    `ext_ttl`, `error`), `auto_extended_lock_lost` (`lock_key`, `rw_mode`, `hold_time`), `lock_hold_limit_reached` (`lock_key`, `rw_mode`,
+    `max_hold_time_during_auto_extend`), `lock_hold_limit_extended` (`lock_key`, `rw_mode`, `hold_time`, `rem_hold_time`, `ext_ttl`, `rem_ttl`);
+- `redis_queued_locks.lock.release` - (a block is passed) the lock release after the block (a child of `redis_queued_locks.lock`);
+  - attributes: `lock_key`, `rw_mode` (held), `release_strategy` (`:expire`, or `:decrease` for the extended reentrant lock), `owner_checked`;
+  - final attributes: `decreased_ttl` (`:decrease`);
+
+**`#lock_series` / `#lock_series!`**: `redis_queued_locks.lock_series` with the same children (`redis_queued_locks.lock_series.acquire`,
+`.try`, `.dequeue`, `.hold`, `.release`) and attributes, with the differences:
+- `lock_keys` (the lock keys of the series) instead of `lock_key`; the events of a lock of the series have both (`lock_key`, `lock_keys`);
+- `failed_lock_key` (the lock that fails the series) in the final attributes of the series span, of the attempt span and in `lock_try_failed`;
+- `lock_series_intermediate_lock_obtained` (`lock_key`, `lock_keys`) and `dead_score_reached__reset_series_position` (`lock_keys`, `priority`)
+  events of the acquirement span; `lock_obstacle` names the lock that blocks the attempt (`lock_key`);
+- `unconfirmed_locks` attribute of the dequeue span; `decreased_ttl` of the release span is the decrease of the extended reentrant locks;
+
+**Lock mutation operations**: one span per operation, the name of the span is the name of its instrumentation event, no events:
+
+- `redis_queued_locks.explicit_lock_release` (`#unlock`): `lock_key`, `lock_key_queue`;
+- `redis_queued_locks.explicit_read_lock_release` (`#unlock_read`): `lock_key`, `acq_id`; final attributes: `lock_res`;
+- `redis_queued_locks.explicit_all_locks_release` (`#clear_locks`): final attributes: `rel_key_cnt`;
+- `redis_queued_locks.release_locks_of` (`#clear_locks_of`, `#clear_current_locks`): `hst_id`, `acq_id`; final attributes: `rel_key_cnt`, `tch_queue_cnt`;
+- `redis_queued_locks.release_locks_of_acquirer` (`#clear_locks_of_acquirer`): `acq_id`; final attributes: `rel_key_cnt`, `tch_queue_cnt`;
+- `redis_queued_locks.release_locks_of_host` (`#clear_locks_of_host`): `hst_id`; final attributes: `rel_key_cnt`, `tch_queue_cnt`;
+- `redis_queued_locks.extend_lock_ttl` (`#extend_lock_ttl`): `lock_key`, `rw_mode`, `all_read_locks`, `ext_ttl`; final attributes: `extended_locks_count`;
+- `redis_queued_locks.clear_dead_requests` (`#clear_dead_requests`): `dead_ttl`; final attributes: `prc_queue_cnt`;
+- `redis_queued_locks.reindex_locks` (`#reindex_locks`): final attributes: `idx_key_cnt`;
+
+---
+
 ## Roadmap
 
 <sup>\[[back to top](#table-of-contents)\]</sup>
@@ -4143,6 +4571,7 @@ Detalized event semantics and payload structure:
       trying to ressurect unexpectedly terminated swarm elements, and will notify about this;
     - swarm logs (thread/ractor has some limitations so the initial implementation does not include swarm logging);
     - swarm instrumentation (thread/ractor has some limitations so the initial implementation does not include swarm instrumentation);
+    - swarm tracing (the same limitations);
   - isolated timeouts which are independent of internal Ruby's timeout implementation (where all timeouts are hostend inside
     the global "timeout request" queue and managed by a single global "timeout wathcer" thread). it should prevent any logic and timeout intersections,
     some GVL-related things and problem situations when the global watcher thread is "dead";
@@ -4167,7 +4596,7 @@ Detalized event semantics and payload structure:
   - Add `ignore timeout errors` ability (for debug purposes);
   - A special explicit documentation section that will explain and clarify which exceptions can be occured and what cases occurs them (at the moment such cases are explained inside the lock methods documentation that is not really convinient);
   - Renaming of some exceptions (such as `RedisQueuedLocks::TimedLockTimeoutError`) to make the related problem more quickly, faster and easier to understand;
-  - Support for detailed `OpenTelemetry` tracing;
+  - tracing: root spans of the lock keeper ticks linked to the hold spans of the extended locks; `trace_attributes:` option (custom span attributes, like `instrument:`); an option to hide lock names in span attributes;
   - `light mode`: an ability to work without any debug and instrumentation logic and data (totally reduced debugging and instrumenting possibilities, but better performance);
   - support for `Dragonfly` database backend (https://github.com/dragonflydb/dragonfly) (https://www.dragonflydb.io/);
   - (_research_) GVL-isolation for lock acquirement logic (try to bypass Ruby's "context-switching" in order to prevent any time-based affects on lock-acquirement logic);

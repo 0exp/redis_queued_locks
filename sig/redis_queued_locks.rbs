@@ -7,8 +7,16 @@ module RedisQueuedLocks
     def notify: (String event, ?Hash[untyped,untyped] payload) -> void
   end
 
+  # NOTE: (tracing) the span handle is an object of the tracer (`untyped`);
+  interface _Traceable
+    def start_span: (String name, Hash[Symbol, untyped] attributes) -> untyped
+    def add_event: (untyped span, String name, Hash[Symbol, untyped] attributes) -> void
+    def finish_span: (untyped span, Hash[Symbol, untyped] attributes, ::Exception? error) -> void
+  end
+
   type loggerObj = Object & _Loggable
   type instrObj = Object & _Instrumentable
+  type tracerObj = Object & _Traceable
 
   type readWriteMode = :read | :write
   type accessStrategy = :queued | :random

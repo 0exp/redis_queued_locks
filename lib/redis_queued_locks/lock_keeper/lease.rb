@@ -12,6 +12,7 @@
 #
 # @api private
 # @since 1.24.0
+# @version 2.2.0
 # rubocop:disable Metrics/ClassLength
 class RedisQueuedLocks::LockKeeper::Lease
   # @return [Array<String>]
@@ -168,6 +169,29 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @since 1.24.0
   attr_reader :instrument
 
+  # @return [#start_span,#add_event,#finish_span]
+  #
+  # @api private
+  # @since 2.2.0
+  attr_reader :tracer
+
+  # The span of the block of code (`nil`: not traced): the keeper reports to it.
+  #
+  # @return [Any,NilClass]
+  #
+  # @api private
+  # @since 2.2.0
+  attr_reader :trace_span
+
+  # The number of the extensions of the locks by the keeper ticks (counted for the traced blocks of
+  # code only: see `#count_auto_extension`).
+  #
+  # @return [Integer]
+  #
+  # @api private
+  # @since 2.2.0
+  attr_reader :auto_extensions
+
   # @param lock_keys [Array<String>]
   # @param lock_readers_keys [Array<String>]
   # @param read_lock_keys [Array<String,NilClass>]
@@ -189,10 +213,13 @@ class RedisQueuedLocks::LockKeeper::Lease
   # @param instrumenter [#notify]
   # @param instr_sampled [Boolean]
   # @param instrument [NilClass,Any]
+  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param trace_span [Any,NilClass] The span of the block of code (`nil`: not traced).
   # @return [void]
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def initialize(
     lock_keys,
@@ -212,7 +239,9 @@ class RedisQueuedLocks::LockKeeper::Lease
     log_sampled,
     instrumenter,
     instr_sampled,
-    instrument
+    instrument,
+    tracer,
+    trace_span
   )
     @lock_keys = lock_keys
     @lock_readers_keys = lock_readers_keys
@@ -239,6 +268,9 @@ class RedisQueuedLocks::LockKeeper::Lease
     @instrumenter = instrumenter
     @instr_sampled = instr_sampled
     @instrument = instrument
+    @tracer = tracer
+    @trace_span = trace_span
+    @auto_extensions = 0
     @lost_locks = Array.new(lock_keys.size, false)
     @lost = false
     @hold_stopped = false
@@ -419,6 +451,16 @@ class RedisQueuedLocks::LockKeeper::Lease
     return extension_ttl unless hold_deadline
 
     [hold_deadline - time, extension_ttl].min #: Integer
+  end
+
+  # Counts an extension of a lock by a keeper tick (the keeper thread only: one writer).
+  #
+  # @return [void]
+  #
+  # @api private
+  # @since 2.2.0
+  def count_auto_extension
+    @auto_extensions += 1
   end
 
   # @param time [Integer]

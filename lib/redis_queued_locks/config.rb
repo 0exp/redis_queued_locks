@@ -50,6 +50,11 @@ class RedisQueuedLocks::Config
   setting('instr_sampling_enabled', false)
   setting('instr_sampling_percent', 15)
   setting('instr_sampler', RedisQueuedLocks::Instrument::Sampler)
+  setting('tracer', RedisQueuedLocks::Tracing::VoidTracer)
+  setting('trace_lock_try', false)
+  setting('trace_sampling_enabled', false)
+  setting('trace_sampling_percent', 15)
+  setting('trace_sampler', RedisQueuedLocks::Tracing::Sampler)
   setting('swarm.auto_swarm', false)
   setting('swarm.supervisor.liveness_probing_period', 2) # NOTE: in seconds
   setting('swarm.probe_hosts.enabled_for_swarm', true)
@@ -127,6 +132,11 @@ class RedisQueuedLocks::Config
   validate('instr_sampling_enabled') { |val| val == true || val == false }
   validate('instr_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
   validate('instr_sampler') { |val| RedisQueuedLocks::Instrument.valid_sampler?(val) }
+  validate('tracer') { |val| RedisQueuedLocks::Tracing.valid_interface?(val) }
+  validate('trace_lock_try') { |val| val == true || val == false }
+  validate('trace_sampling_enabled') { |val| val == true || val == false }
+  validate('trace_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
+  validate('trace_sampler') { |val| RedisQueuedLocks::Tracing.valid_sampler?(val) }
   validate('default_conflict_strategy') do |val|
     # rubocop:disable Layout/MultilineOperationIndentation
     val == :work_through ||

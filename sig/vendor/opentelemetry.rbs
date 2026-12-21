@@ -1,0 +1,53 @@
+# NOTE: the subset of the OpenTelemetry API (`opentelemetry-api` gem) used by
+#   `RedisQueuedLocks::Tracing::OpenTelemetry` (not a dependency of RQL);
+module OpenTelemetry
+  def self.tracer_provider: () -> Trace::TracerProvider
+
+  class Context
+    def self.attach: (Context context) -> untyped
+    def self.detach: (untyped token) -> bool
+  end
+
+  module Trace
+    def self.current_span: (?Context? context) -> Span
+    def self.context_with_span: (Span span, ?parent_context: Context) -> Context
+
+    class TracerProvider
+      def tracer: (?String? name, ?String? version) -> Tracer
+    end
+
+    class Tracer
+      def start_span: (
+        String name,
+        ?with_parent: Context?,
+        ?attributes: Hash[String, untyped]?,
+        ?links: Array[untyped]?,
+        ?start_timestamp: untyped,
+        ?kind: Symbol?
+      ) -> Span
+    end
+
+    class Span
+      def context: () -> SpanContext
+      def recording?: () -> bool
+      def add_attributes: (Hash[String, untyped] attributes) -> self
+      def add_event: (String name, ?attributes: Hash[String, untyped]?, ?timestamp: untyped) -> self
+      def record_exception: (Exception exception, ?attributes: Hash[String, untyped]?) -> void
+      def status=: (Status status) -> void
+      def finish: (?end_timestamp: untyped) -> self
+    end
+
+    class SpanContext
+      def valid?: () -> bool
+      def trace_flags: () -> TraceFlags
+    end
+
+    class TraceFlags
+      def sampled?: () -> bool
+    end
+
+    class Status
+      def self.error: (?String description) -> Status
+    end
+  end
+end

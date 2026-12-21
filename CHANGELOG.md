@@ -1,4 +1,14 @@
 ## [Unreleased]
+### Added
+- *Brand New Feature*: **Tracing**: spans of the lock acquirement, hold and release, of the lock auto extension outcomes and of the lock
+  mutation operations, sampled like logs and instrumentation (see README "Tracing"):
+  - `RedisQueuedLocks::Tracing::OpenTelemetry` tracer (the `opentelemetry-api` gem of your application) or your own tracer (`start_span`, `add_event`, `finish_span`);
+  - `RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler`: follows the sampling decision of the current OpenTelemetry trace;
+  - `config['tracer']`, `config['trace_lock_try']`, `config['trace_sampling_enabled']`, `config['trace_sampling_percent']`, `config['trace_sampler']`;
+  - `tracer:`, `trace_lock_try:`, `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` options of the traced methods;
+- **[Claude instructions]** the observability rules cover tracing (trace visitors, one span per mutation operation, the sampling decision once per operation);
+  the Steep pitfall of type annotations inside the line range of an `ensure`;
+- **[Dev dependencies]** `opentelemetry-sdk`: the specs of the OpenTelemetry tracer (in-memory span exporter);
 
 ## [2.1.0] - 2026-12-15
 ### Added

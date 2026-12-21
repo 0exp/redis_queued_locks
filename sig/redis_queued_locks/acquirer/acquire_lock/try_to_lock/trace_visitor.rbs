@@ -1,0 +1,29 @@
+use RedisQueuedLocks as RQL
+
+module RedisQueuedLocks
+  module Acquirer
+    module AcquireLock
+      module TryToLock
+        module TraceVisitor
+          def self.dead_requests_dropped: (
+            RQL::tracerObj tracer,
+            untyped? span,
+            String lock_key,
+            Array[[String, Integer]] dropped_requests
+          ) -> void
+
+          def self.lock_obstacle: (
+            RQL::tracerObj tracer,
+            untyped? span,
+            bool trace_lock_try,
+            String lock_key,
+            Symbol obstacle,
+            [String, Float]? waiting_request,
+            [String, Float]? opposite_waiting_request,
+            String? current_lock_obtainer
+          ) -> void
+        end
+      end
+    end
+  end
+end

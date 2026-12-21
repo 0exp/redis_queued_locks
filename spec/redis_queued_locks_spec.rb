@@ -3887,8 +3887,12 @@ RSpec.shared_examples 'redis_queued_locks' do
     expect(test_notifier.notifications[1][:payload][:instrument]).to eq(nil)
   end
 
-  specify 'log and instrumentation samplers: <sampling_percent>% of invocations' do
-    samplers = [RedisQueuedLocks::Logging::Sampler, RedisQueuedLocks::Instrument::Sampler]
+  specify 'log, instrumentation and trace samplers: <sampling_percent>% of invocations' do
+    samplers = [
+      RedisQueuedLocks::Logging::Sampler,
+      RedisQueuedLocks::Instrument::Sampler,
+      RedisQueuedLocks::Tracing::Sampler
+    ]
 
     aggregate_failures 'the boundaries (one of 100 equally probable values)' do
       samplers.each do |sampler|
@@ -5195,6 +5199,859 @@ RSpec.shared_examples 'redis_queued_locks' do
         config['swarm.flush_zombies.redis_config.pool_config'] = {}
       end
     end.not_to raise_error
+  end
+
+  describe 'tracing' do
+    # NOTE: the fake tracer: the spans with their parents (the current span is the last started
+    #   span that is not finished yet, like the context of OpenTelemetry in one thread), their
+    #   events (the lock keeper adds them from its thread) and the spans finished out of the
+    #   reverse order of their start (`lifo_violations`);
+    let(:test_tracer_class) do
+      Class.new do
+        attr_reader :spans
+        attr_reader :lifo_violations
+
+        def initialize
+          @spans = []
+          @current_spans = []
+          @lifo_violations = 0
+          @mutex = Mutex.new
+        end
+
+        def start_span(name, attributes)
+          @mutex.synchronize do
+            span = {
+              name:, attributes:, parent: @current_spans.last, events: [],
+              finish_attributes: nil, error: nil, finished: false
+            }
+            @spans << span
+            @current_spans << span
+            span
+          end
+        end
+
+        def add_event(span, name, attributes)
+          @mutex.synchronize { span[:events] << { name:, attributes: } }
+        end
+
+        def finish_span(span, attributes, error)
+          @mutex.synchronize do
+            @lifo_violations += 1 unless @current_spans.last.equal?(span)
+            @current_spans.delete_if { |current_span| current_span.equal?(span) }
+            span.merge!(finish_attributes: attributes, error:, finished: true)
+          end
+        end
+
+        def span(name, index = 0)
+          spans.select { |span| span[:name] == name }[index]
+        end
+
+        def tree
+          spans.map { |span| [span[:name], span[:parent]&.fetch(:name)] }
+        end
+      end
+    end
+
+    specify 'lock spans: the acquirement, the hold (the parent of the block spans), the release' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+
+      client.lock('trace.lock', ttl: 10_000, priority: 5) do
+        tracer.finish_span(tracer.start_span('app.block', {}), {}, nil)
+      end
+
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock', nil],
+        ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.hold', 'redis_queued_locks.lock'],
+        ['app.block', 'redis_queued_locks.lock.hold'],
+        ['redis_queued_locks.lock.release', 'redis_queued_locks.lock']
+      ])
+      expect(tracer.spans).to all(include(finished: true, error: nil))
+      expect(tracer.lifo_violations).to eq(0)
+      expect(tracer.span('redis_queued_locks.lock')).to include(
+        attributes: {
+          lock_key: 'rql:lock:trace.lock', rw_mode: :write, priority: 5, ttl: 10_000,
+          queue_ttl: client.config['default_queue_ttl'],
+          timeout: client.config['try_to_lock_timeout'], retry_count: client.config['retry_count'],
+          fail_fast: false, access_strategy: :queued, conflict_strategy: :wait_for_lock,
+          timed: false, auto_extend: false, acq_id: client.current_acquirer_id,
+          hst_id: client.current_host_id, lock_index_enabled: client.config['lock_index_enabled']
+        },
+        finish_attributes: match({
+          acquired: true, result: :lock_obtaining, tries: 0, acq_time: be_a(Numeric),
+          hold_time: be_a(Numeric)
+        })
+      )
+      expect(tracer.span('redis_queued_locks.lock.acquire')).to include(
+        attributes: { lock_key: 'rql:lock:trace.lock', rw_mode: :write, priority: 5 },
+        finish_attributes: { acquired: true, result: :lock_obtaining, tries: 0 },
+        events: []
+      )
+      expect(tracer.span('redis_queued_locks.lock.hold')).to include(
+        attributes: {
+          lock_key: 'rql:lock:trace.lock', rw_mode: :write, timed: false, auto_extend: false,
+          max_hold_time_during_auto_extend: nil
+        },
+        finish_attributes: { auto_extensions: nil, lock_lost: nil, hold_limit_reached: nil }
+      )
+      expect(tracer.span('redis_queued_locks.lock.release')).to include(
+        attributes: {
+          lock_key: 'rql:lock:trace.lock', rw_mode: :write, release_strategy: :expire,
+          owner_checked: false
+        },
+        finish_attributes: { decreased_ttl: nil }
+      )
+
+      # NOTE: without a block of code: the acquirement only
+      tracer.spans.clear
+      client.lock('trace.no_block', ttl: 10_000)
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock', nil],
+        ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock']
+      ])
+      expect(tracer.span('redis_queued_locks.lock')[:finish_attributes]).to include(
+        acquired: true, hold_time: nil
+      )
+
+      # NOTE: a read lock is released by its acquirer only (owner-checked)
+      tracer.spans.clear
+      client.lock('trace.read', ttl: 10_000, rw_mode: :read) { nil }
+      expect(tracer.span('redis_queued_locks.lock')[:attributes]).to include(rw_mode: :read)
+      expect(tracer.span('redis_queued_locks.lock.release')[:attributes]).to include(
+        rw_mode: :read, release_strategy: :expire, owner_checked: true
+      )
+
+      # NOTE: a reentrant lock: the spans of the inner invocation are nested in the hold span, the
+      #   lock ttl extended by the inner invocation is decreased after its block
+      tracer.spans.clear
+      client.lock('trace.reentrant', ttl: 10_000) do
+        client.lock('trace.reentrant', ttl: 5_000, conflict_strategy: :extendable_work_through) do
+          nil
+        end
+      end
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock', nil],
+        ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.hold', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock', 'redis_queued_locks.lock.hold'],
+        ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.hold', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.release', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.release', 'redis_queued_locks.lock']
+      ])
+      expect(tracer.span('redis_queued_locks.lock.acquire', 1)[:finish_attributes]).to include(
+        acquired: true, result: :extendable_conflict_work_through
+      )
+      expect(tracer.span('redis_queued_locks.lock.release', 0)).to include(
+        attributes: include(release_strategy: :decrease),
+        finish_attributes: { decreased_ttl: be_a(Numeric) }
+      )
+      expect(tracer.span('redis_queued_locks.lock.release', 1)[:attributes]).to include(
+        release_strategy: :expire
+      )
+      expect(tracer.lifo_violations).to eq(0)
+      client.clear_locks
+    end
+
+    specify 'failed lock acquirements: failure attributes, the error status of raised errors' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+      other_client = RedisQueuedLocks::Client.new(redis)
+      other_client.lock('trace.held', ttl: 10_000)
+
+      aggregate_failures 'a failure result: no error' do
+        expect(client.lock('trace.held', fail_fast: true)).to eq(
+          { ok: false, result: :fail_fast_no_try }
+        )
+        expect(tracer.tree).to eq([
+          ['redis_queued_locks.lock', nil],
+          ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock']
+        ])
+        expect(tracer.spans).to all(include(finished: true, error: nil))
+        expect(tracer.span('redis_queued_locks.lock')[:finish_attributes]).to match({
+          acquired: false, result: :fail_fast_no_try, tries: 0, acq_time: be_a(Numeric),
+          hold_time: nil
+        })
+        expect(tracer.span('redis_queued_locks.lock.acquire')).to include(
+          finish_attributes: { acquired: false, result: :fail_fast_no_try, tries: 0 },
+          events: [{
+            name: 'lock_try_failed',
+            attributes: {
+              lock_key: 'rql:lock:trace.held', try_number: 1, result: :fail_fast_no_try
+            }
+          }]
+        )
+      end
+
+      aggregate_failures 'a raised error (raise_errors): the error of the lock and acquirement' do
+        tracer.spans.clear
+        expect { client.lock!('trace.held', fail_fast: true) }.to raise_error(
+          RedisQueuedLocks::LockAlreadyObtainedError
+        )
+        expect(tracer.span('redis_queued_locks.lock')).to include(
+          finish_attributes: include(acquired: false, result: :fail_fast_no_try),
+          finished: true,
+          error: be_a(RedisQueuedLocks::LockAlreadyObtainedError)
+        )
+        expect(tracer.span('redis_queued_locks.lock.acquire')).to include(
+          finish_attributes: include(acquired: false, result: :fail_fast_no_try),
+          finished: true,
+          error: be_a(RedisQueuedLocks::LockAlreadyObtainedError)
+        )
+        expect(tracer.lifo_violations).to eq(0)
+      end
+
+      aggregate_failures 'the acquirement timeout: the timeout event, the dequeue span' do
+        tracer.spans.clear
+        expect(client.lock('trace.held', timeout: 1, retry_count: nil, retry_delay: 100)).to eq(
+          { ok: false, result: :timeout_reached }
+        )
+        expect(tracer.tree).to eq([
+          ['redis_queued_locks.lock', nil],
+          ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock'],
+          ['redis_queued_locks.lock.dequeue', 'redis_queued_locks.lock.acquire']
+        ])
+        expect(tracer.spans).to all(include(finished: true, error: nil))
+        expect(tracer.span('redis_queued_locks.lock')[:finish_attributes]).to include(
+          acquired: false, result: :timeout_reached
+        )
+        acquire_span = tracer.span('redis_queued_locks.lock.acquire')
+        expect(acquire_span[:finish_attributes]).to include(
+          acquired: false, result: :timeout_reached
+        )
+        expect(acquire_span[:events].last).to eq({
+          name: 'lock_acquirement_timeout',
+          attributes: { lock_key: 'rql:lock:trace.held', timeout: 1 }
+        })
+        expect(tracer.span('redis_queued_locks.lock.dequeue')[:attributes]).to eq({
+          lock_key: 'rql:lock:trace.held', rw_mode: :write, unconfirmed_lock: false
+        })
+      end
+
+      aggregate_failures 'an error of the block of code: the error of the lock and hold spans' do
+        tracer.spans.clear
+        expect do
+          client.lock('trace.block', ttl: 10_000) { raise(ZeroDivisionError, 'block error') }
+        end.to raise_error(ZeroDivisionError)
+        expect(tracer.span('redis_queued_locks.lock')).to include(
+          finish_attributes: include(acquired: true, result: :lock_obtaining),
+          error: be_a(ZeroDivisionError)
+        )
+        expect(tracer.span('redis_queued_locks.lock.acquire')[:error]).to eq(nil)
+        expect(tracer.span('redis_queued_locks.lock.hold')[:error]).to be_a(ZeroDivisionError)
+        expect(tracer.span('redis_queued_locks.lock.release')[:error]).to eq(nil)
+        expect(tracer.spans).to all(include(finished: true))
+        expect(tracer.lifo_violations).to eq(0)
+      end
+
+      other_client.clear_locks
+      expect(client.keys).to be_empty
+    end
+
+    specify 'trace_lock_try: the spans of the attempts with their lock obstacles' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+      other_client = RedisQueuedLocks::Client.new(redis)
+      other_client.lock('trace.try', ttl: 10_000)
+
+      # NOTE: without `trace_lock_try`: no attempt spans and no lock obstacle events
+      client.lock('trace.try', retry_count: 2, retry_delay: 10, retry_jitter: 0)
+      expect(tracer.spans.map { |span| span[:name] }).to eq(%w[
+        redis_queued_locks.lock redis_queued_locks.lock.acquire redis_queued_locks.lock.dequeue
+      ])
+      expect(tracer.spans.flat_map { |span| span[:events] }.map { |event| event[:name] }).to eq(
+        %w[lock_try_failed lock_try_failed]
+      )
+
+      tracer.spans.clear
+      client.lock(
+        'trace.try', retry_count: 2, retry_delay: 10, retry_jitter: 0, trace_lock_try: true
+      )
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock', nil],
+        ['redis_queued_locks.lock.acquire', 'redis_queued_locks.lock'],
+        ['redis_queued_locks.lock.try', 'redis_queued_locks.lock.acquire'],
+        ['redis_queued_locks.lock.try', 'redis_queued_locks.lock.acquire'],
+        ['redis_queued_locks.lock.dequeue', 'redis_queued_locks.lock.acquire']
+      ])
+      try_spans = tracer.spans.select { |span| span[:name] == 'redis_queued_locks.lock.try' }
+      expect(try_spans.map { |span| span[:attributes] }).to eq([
+        { lock_key: 'rql:lock:trace.try', try_number: 1, retry_attempt: false },
+        { lock_key: 'rql:lock:trace.try', try_number: 2, retry_attempt: true }
+      ])
+      expect(try_spans).to all(include(
+        finish_attributes: { result: :lock_is_still_acquired },
+        events: [{
+          name: 'lock_obstacle',
+          attributes: {
+            lock_key: 'rql:lock:trace.try', obstacle: :lock_is_still_acquired,
+            first_acq_id_in_queue: client.current_acquirer_id, first_priority_in_queue: 0,
+            ahead_acq_id: nil, ahead_priority: nil, lock_obtainer: other_client.current_acquirer_id
+          }
+        }]
+      ))
+      acquire_events = tracer.span('redis_queued_locks.lock.acquire')[:events]
+      expect(acquire_events.map { |event| event[:name] }).to eq(%w[lock_try_failed lock_try_failed])
+      expect(tracer.lifo_violations).to eq(0)
+
+      # NOTE: `config['trace_lock_try']` is the default of the `trace_lock_try:` keyword
+      tracer.spans.clear
+      client.configure { |config| config['trace_lock_try'] = true }
+      client.lock('trace.try', fail_fast: true)
+      expect(tracer.span('redis_queued_locks.lock.try')).to include(
+        finish_attributes: { result: :fail_fast_no_try }
+      )
+
+      other_client.clear_locks
+    end
+
+    specify 'trace sampling: one decision per operation, trace_sample_this, the void tracer' do
+      tracer = test_tracer_class.new
+      sampler = Class.new do
+        attr_reader :percents
+        attr_accessor :decision
+
+        def initialize
+          @percents = []
+          @decision = false
+        end
+
+        def sampling_happened?(sampling_percent)
+          percents << sampling_percent
+          decision
+        end
+      end.new
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = tracer
+        config['trace_sampling_enabled'] = true
+        config['trace_sampling_percent'] = 25
+        config['trace_sampler'] = sampler
+      end
+
+      # NOTE: not sampled: no spans
+      client.lock('trace.sampling', ttl: 10_000) { nil }
+      client.lock('trace.sampling', ttl: 10_000)
+      client.unlock('trace.sampling')
+      expect(tracer.spans).to be_empty
+      expect(sampler.percents).to eq([25, 25, 25])
+
+      # NOTE: sampled: all spans of the operation
+      sampler.decision = true
+      client.lock('trace.sampling', ttl: 10_000, trace_lock_try: true) { nil }
+      client.unlock('trace.sampling')
+      expect(tracer.spans.map { |span| span[:name] }).to eq(%w[
+        redis_queued_locks.lock redis_queued_locks.lock.acquire redis_queued_locks.lock.try
+        redis_queued_locks.lock.hold redis_queued_locks.lock.release
+        redis_queued_locks.explicit_lock_release
+      ])
+      expect(sampler.percents).to eq([25, 25, 25, 25, 25])
+
+      # NOTE: `trace_sample_this`: traced despite the enabled sampling (no sampling decision)
+      sampler.decision = false
+      tracer.spans.clear
+      client.lock('trace.sampling', ttl: 10_000, trace_sample_this: true) { nil }
+      client.unlock('trace.sampling', trace_sample_this: true)
+      expect(tracer.spans.size).to eq(5)
+      expect(sampler.percents.size).to eq(5)
+
+      # NOTE: per-call sampling settings
+      tracer.spans.clear
+      client.lock('trace.sampling', ttl: 10_000, trace_sampling_enabled: false) { nil }
+      client.lock('trace.sampling', ttl: 10_000, trace_sampling_percent: 50) { nil }
+      expect(tracer.spans.size).to eq(4)
+      expect(sampler.percents).to eq([25, 25, 25, 25, 25, 50])
+
+      # NOTE: the void tracer never traces: no sampling decision
+      void_client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['trace_sampling_enabled'] = true
+        config['trace_sampler'] = sampler
+      end
+      void_client.lock('trace.sampling', ttl: 10_000) { nil }
+      void_client.unlock('trace.sampling')
+      expect(sampler.percents.size).to eq(6)
+      expect(
+        RedisQueuedLocks::Tracing.should_trace?(
+          RedisQueuedLocks::Tracing::VoidTracer, false, true, 100, RedisQueuedLocks::Tracing::Sampler
+        )
+      ).to eq(false)
+    end
+
+    specify 'lock auto extension: the events of the lock keeper on the hold span' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+
+      # NOTE: the block is longer than the lock ttl: the lock is extended by the keeper thread
+      client.lock('trace.auto', ttl: 300, auto_extend: true) { sleep(0.7) }
+      expect(tracer.span('redis_queued_locks.lock.hold')).to include(
+        attributes: include(
+          auto_extend: true,
+          max_hold_time_during_auto_extend:
+            client.config['default_max_hold_time_during_auto_extend']
+        ),
+        finish_attributes: {
+          auto_extensions: be >= 1, lock_lost: false, hold_limit_reached: false
+        },
+        events: []
+      )
+      expect(tracer.span('redis_queued_locks.lock.release')[:attributes]).to include(
+        owner_checked: true
+      )
+
+      # NOTE: the hold limit stops the extensions (reported by the keeper thread)
+      tracer.spans.clear
+      client.lock(
+        'trace.auto', ttl: 300, auto_extend: true, max_hold_time_during_auto_extend: 400
+      ) { sleep(0.9) }
+      expect(tracer.span('redis_queued_locks.lock.hold')).to include(
+        finish_attributes: include(hold_limit_reached: true),
+        events: [{
+          name: 'lock_hold_limit_reached',
+          attributes: {
+            lock_key: 'rql:lock:trace.auto', rw_mode: :write, max_hold_time_during_auto_extend: 400
+          }
+        }]
+      )
+
+      # NOTE: the lease of the block moves the hold limit
+      tracer.spans.clear
+      client.lock(
+        'trace.auto', ttl: 300, auto_extend: true, max_hold_time_during_auto_extend: 1_000
+      ) { |lease| lease.hold_for(2_000) }
+      expect(tracer.span('redis_queued_locks.lock.hold')[:events]).to match([{
+        name: 'lock_hold_limit_extended',
+        attributes: {
+          lock_key: 'rql:lock:trace.auto', rw_mode: :write, hold_time: 2_000,
+          rem_hold_time: be_a(Integer), ext_ttl: be_a(Integer), rem_ttl: be_a(Integer)
+        }
+      }])
+      expect(tracer.lifo_violations).to eq(0)
+      expect(client.keys).to be_empty
+    end
+
+    specify 'lock series spans: the lock keys of the series, the lock that fails the series' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+      lock_keys = %w[rql:lock:trace.series.a rql:lock:trace.series.b]
+
+      client.lock_series('trace.series.a', 'trace.series.b', ttl: 10_000) do
+        tracer.finish_span(tracer.start_span('app.block', {}), {}, nil)
+      end
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock_series', nil],
+        ['redis_queued_locks.lock_series.acquire', 'redis_queued_locks.lock_series'],
+        ['redis_queued_locks.lock_series.hold', 'redis_queued_locks.lock_series'],
+        ['app.block', 'redis_queued_locks.lock_series.hold'],
+        ['redis_queued_locks.lock_series.release', 'redis_queued_locks.lock_series']
+      ])
+      expect(tracer.spans).to all(include(finished: true, error: nil))
+      expect(tracer.span('redis_queued_locks.lock_series')).to include(
+        attributes: include(
+          lock_keys:, rw_mode: :write, priority: 0, ttl: 10_000,
+          lock_index_enabled: client.config['lock_index_enabled']
+        ),
+        finish_attributes: match({
+          acquired: true, result: :lock_series_obtaining, failed_lock_key: nil, tries: 0,
+          acq_time: be_a(Numeric), hold_time: be_a(Numeric)
+        })
+      )
+      expect(tracer.span('redis_queued_locks.lock_series.acquire')[:events]).to eq(
+        lock_keys.map do |lock_key|
+          { name: 'lock_series_intermediate_lock_obtained', attributes: { lock_key:, lock_keys: } }
+        end
+      )
+      expect(tracer.span('redis_queued_locks.lock_series.release')[:attributes]).to eq(
+        { lock_keys:, rw_mode: :write }
+      )
+
+      other_client = RedisQueuedLocks::Client.new(redis)
+      other_client.lock('trace.series.b', ttl: 10_000)
+      tracer.spans.clear
+      client.lock_series(
+        'trace.series.a', 'trace.series.b',
+        retry_count: 1, retry_delay: 10, retry_jitter: 0, trace_lock_try: true
+      )
+      expect(tracer.tree).to eq([
+        ['redis_queued_locks.lock_series', nil],
+        ['redis_queued_locks.lock_series.acquire', 'redis_queued_locks.lock_series'],
+        ['redis_queued_locks.lock_series.try', 'redis_queued_locks.lock_series.acquire'],
+        ['redis_queued_locks.lock_series.dequeue', 'redis_queued_locks.lock_series.acquire']
+      ])
+      expect(tracer.span('redis_queued_locks.lock_series')[:finish_attributes]).to include(
+        acquired: false, result: :retry_limit_reached, failed_lock_key: 'rql:lock:trace.series.b'
+      )
+      expect(tracer.span('redis_queued_locks.lock_series.try')).to include(
+        finish_attributes: { result: :lock_is_still_acquired, failed_lock_key: lock_keys.last },
+        events: [include(
+          name: 'lock_obstacle',
+          attributes: include(
+            lock_key: lock_keys.last, obstacle: :lock_is_still_acquired,
+            lock_obtainer: other_client.current_acquirer_id
+          )
+        )]
+      )
+      expect(tracer.span('redis_queued_locks.lock_series.dequeue')[:attributes]).to eq(
+        { lock_keys:, rw_mode: :write, unconfirmed_locks: false }
+      )
+      expect(tracer.lifo_violations).to eq(0)
+      other_client.clear_locks
+      expect(client.keys).to be_empty
+    end
+
+    specify 'lock mutation operations: one span per operation with the data of its event' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+      void_tracer = RedisQueuedLocks::Tracing::VoidTracer
+
+      client.lock('trace.write', ttl: 10_000, tracer: void_tracer)
+      client.lock('trace.read', ttl: 10_000, rw_mode: :read, tracer: void_tracer)
+      client.extend_lock_ttl('trace.write', 1_000)
+      client.unlock_read('trace.read')
+      client.unlock('trace.write')
+      client.lock('trace.a', ttl: 10_000, tracer: void_tracer)
+      client.clear_locks
+      client.lock('trace.b', ttl: 10_000, tracer: void_tracer)
+      client.clear_current_locks
+      client.lock('trace.c', ttl: 10_000, tracer: void_tracer)
+      client.clear_locks_of_acquirer(client.current_acquirer_id)
+      client.lock('trace.d', ttl: 10_000, tracer: void_tracer)
+      client.clear_locks_of_host(client.current_host_id)
+      client.clear_dead_requests(dead_ttl: 1)
+      client.reindex_locks
+
+      acq_id = client.current_acquirer_id
+      hst_id = client.current_host_id
+      reported_spans =
+        tracer.spans.map { |span| span.slice(:name, :attributes, :finish_attributes) }
+      expect(reported_spans).to match([
+        {
+          name: 'redis_queued_locks.extend_lock_ttl',
+          attributes: {
+            lock_key: 'rql:lock:trace.write', rw_mode: :write, all_read_locks: false, ext_ttl: 1_000
+          },
+          finish_attributes: { extended_locks_count: 1 }
+        },
+        {
+          name: 'redis_queued_locks.explicit_read_lock_release',
+          attributes: { lock_key: 'rql:lock:trace.read', acq_id: },
+          finish_attributes: { lock_res: :released }
+        },
+        {
+          name: 'redis_queued_locks.explicit_lock_release',
+          attributes: {
+            lock_key: 'rql:lock:trace.write', lock_key_queue: 'rql:lock_queue:trace.write'
+          },
+          finish_attributes: {}
+        },
+        {
+          name: 'redis_queued_locks.explicit_all_locks_release',
+          attributes: {},
+          finish_attributes: { rel_key_cnt: be_a(Integer) }
+        },
+        {
+          name: 'redis_queued_locks.release_locks_of',
+          attributes: { hst_id:, acq_id: },
+          finish_attributes: { rel_key_cnt: 1, tch_queue_cnt: be_a(Integer) }
+        },
+        {
+          name: 'redis_queued_locks.release_locks_of_acquirer',
+          attributes: { acq_id: },
+          finish_attributes: { rel_key_cnt: 1, tch_queue_cnt: be_a(Integer) }
+        },
+        {
+          name: 'redis_queued_locks.release_locks_of_host',
+          attributes: { hst_id: },
+          finish_attributes: { rel_key_cnt: 1, tch_queue_cnt: be_a(Integer) }
+        },
+        {
+          name: 'redis_queued_locks.clear_dead_requests',
+          attributes: { dead_ttl: 1 },
+          finish_attributes: { prc_queue_cnt: be_a(Integer) }
+        },
+        {
+          name: 'redis_queued_locks.reindex_locks',
+          attributes: {},
+          finish_attributes: { idx_key_cnt: be_a(Integer) }
+        }
+      ])
+      expect(tracer.spans).to all(include(parent: nil, events: [], finished: true, error: nil))
+
+      # NOTE: an error that leaves the operation is recorded (no final attributes without a result)
+      tracer.spans.clear
+      allow(RedisQueuedLocks::Acquirer::ReleaseAllLocks).to receive(:fully_release_all_locks)
+        .and_raise(RedisClient::ConnectionError, 'broken connection')
+      expect { client.clear_locks }.to raise_error(RedisClient::ConnectionError)
+      expect(tracer.spans).to match([include(
+        name: 'redis_queued_locks.explicit_all_locks_release', finish_attributes: {},
+        finished: true, error: be_a(RedisClient::ConnectionError)
+      )])
+    end
+
+    specify 'a broken tracer never breaks the locks' do
+      broken_start_tracer = Class.new do
+        def start_span(_name, _attributes) = raise(StandardError, 'broken start_span')
+        def add_event(_span, _name, _attributes) = nil
+        def finish_span(_span, _attributes, _error) = nil
+      end.new
+      broken_finish_tracer = Class.new do
+        def start_span(_name, _attributes) = Object.new
+        def add_event(_span, _name, _attributes) = raise(StandardError, 'broken add_event')
+        def finish_span(_span, _attributes, _error) = raise(StandardError, 'broken finish_span')
+      end.new
+
+      [broken_start_tracer, broken_finish_tracer].each do |tracer|
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = tracer
+          config['trace_lock_try'] = true
+        end
+
+        expect(client.lock('trace.broken', ttl: 10_000) { :block_result }).to eq(:block_result)
+        expect(
+          client.lock('trace.broken', ttl: 300, auto_extend: true) do |lease|
+            lease.hold_for(1_000)
+            :extended
+          end
+        ).to eq(:extended)
+        expect(client.lock_series('trace.broken.a', 'trace.broken.b') { :series }).to eq(:series)
+        expect(client.lock('trace.broken', ttl: 10_000)).to match({ ok: true, result: be_a(Hash) })
+        expect(client.extend_lock_ttl('trace.broken', 1_000)).to match(
+          { ok: true, result: { extended_locks_count: 1 } }
+        )
+        expect(client.unlock('trace.broken')).to match({ ok: true, result: be_a(Hash) })
+        expect(client.keys).to be_empty
+      end
+    end
+
+    specify 'config: the tracer and trace sampler interfaces, the trace sampling settings' do
+      valid = lambda do |key, value|
+        expect { RedisQueuedLocks::Client.new(redis) { |config| config[key] = value } }
+          .not_to raise_error
+      end
+      invalid = lambda do |key, value|
+        expect { RedisQueuedLocks::Client.new(redis) { |config| config[key] = value } }
+          .to raise_error(RedisQueuedLocks::ConfigValidationError)
+      end
+
+      aggregate_failures 'trace sampler and sampling settings' do
+        valid.call('trace_sampler', RedisQueuedLocks::Tracing::Sampler)
+        valid.call('trace_sampler', RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler)
+        invalid.call('trace_sampler', Object.new)
+        invalid.call('trace_sampler', Class.new { def sampling_happened? = true }.new)
+        valid.call('trace_sampling_percent', 0)
+        valid.call('trace_sampling_percent', 100)
+        invalid.call('trace_sampling_percent', 101)
+        invalid.call('trace_sampling_percent', -1)
+        invalid.call('trace_sampling_percent', '15')
+        invalid.call('trace_sampling_enabled', nil)
+        invalid.call('trace_lock_try', 1)
+      end
+
+      aggregate_failures 'tracer' do
+        valid.call('tracer', RedisQueuedLocks::Tracing::VoidTracer)
+        valid.call('tracer', RedisQueuedLocks::Tracing::OpenTelemetry)
+        valid.call('tracer', test_tracer_class.new)
+        # NOTE: optional parameters, keyword parameters and a block parameter are allowed
+        valid.call('tracer', Class.new do
+          def start_span(_name, _attributes = {}, &_block) = nil
+          def add_event(_span, _name, _attributes, *) = nil
+          def finish_span(_span, _attributes, _error = nil, **) = nil
+        end.new)
+        invalid.call('tracer', Object.new)
+        invalid.call('tracer', Class.new do
+          def start_span(_name) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, _error) = nil
+        end.new)
+        invalid.call('tracer', Class.new do
+          def start_span(_name, _attributes) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, error:) = nil
+        end.new)
+        # NOTE: the OpenTelemetry tracer needs the OpenTelemetry API
+        hide_const('OpenTelemetry::Trace')
+        invalid.call('tracer', RedisQueuedLocks::Tracing::OpenTelemetry)
+      end
+    end
+
+    describe 'OpenTelemetry tracer' do
+      let(:otel_exporter) { OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new }
+      let(:otel_provider) do
+        provider = OpenTelemetry::SDK::Trace::TracerProvider.new
+        provider.add_span_processor(
+          OpenTelemetry::SDK::Trace::Export::SimpleSpanProcessor.new(otel_exporter)
+        )
+        provider
+      end
+      let(:otel_spans) do
+        -> { otel_exporter.finished_spans.to_h { |span| [span.name, span] } }
+      end
+
+      # NOTE: `RedisQueuedLocks::Tracing::OpenTelemetry` uses the global tracer provider: an example
+      #   sets its own one, the no-op provider of the API is set after the example (not the default
+      #   proxy provider: its delegate is set once, the next replacement would log a warning)
+      after { OpenTelemetry.tracer_provider = OpenTelemetry::Trace::TracerProvider.new }
+
+      specify 'spans of the redis_queued_locks tracer: nested in the current span, attributes' do
+        OpenTelemetry.tracer_provider = otel_provider
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+        end
+        app_tracer = otel_provider.tracer('app')
+
+        app_tracer.in_span('app.request') do
+          client.lock('otel.lock', ttl: 10_000) do
+            app_tracer.in_span('app.block') { nil }
+          end
+        end
+
+        spans = otel_spans.call
+        parent_name = lambda do |span|
+          spans.values.find { |other_span| other_span.span_id == span.parent_span_id }&.name
+        end
+        expect(spans.transform_values(&parent_name)).to eq({
+          'app.request' => nil,
+          'redis_queued_locks.lock' => 'app.request',
+          'redis_queued_locks.lock.acquire' => 'redis_queued_locks.lock',
+          'redis_queued_locks.lock.hold' => 'redis_queued_locks.lock',
+          'app.block' => 'redis_queued_locks.lock.hold',
+          'redis_queued_locks.lock.release' => 'redis_queued_locks.lock'
+        })
+        expect(spans.values.map(&:trace_id).uniq.size).to eq(1)
+
+        lock_span = spans['redis_queued_locks.lock']
+        expect(lock_span.instrumentation_scope.name).to eq('redis_queued_locks')
+        expect(lock_span.instrumentation_scope.version).to eq(RedisQueuedLocks::VERSION)
+        expect(lock_span.kind).to eq(:internal)
+        expect(lock_span.status.code).to eq(OpenTelemetry::Trace::Status::UNSET)
+        expect(lock_span.attributes).to include(
+          'redis_queued_locks.lock_key' => 'rql:lock:otel.lock',
+          'redis_queued_locks.rw_mode' => 'write',
+          'redis_queued_locks.priority' => 0,
+          'redis_queued_locks.ttl' => 10_000,
+          'redis_queued_locks.fail_fast' => false,
+          'redis_queued_locks.acq_id' => client.current_acquirer_id,
+          'redis_queued_locks.acquired' => true,
+          'redis_queued_locks.result' => 'lock_obtaining',
+          'redis_queued_locks.tries' => 0
+        )
+        expect(lock_span.attributes['redis_queued_locks.hold_time']).to be_a(Float)
+        # NOTE: `nil` values are not recorded
+        expect(spans['redis_queued_locks.lock.hold'].attributes).to eq({
+          'redis_queued_locks.lock_key' => 'rql:lock:otel.lock',
+          'redis_queued_locks.rw_mode' => 'write',
+          'redis_queued_locks.timed' => false,
+          'redis_queued_locks.auto_extend' => false
+        })
+        # NOTE: the finished spans are detached (no current span after the invocation)
+        expect(OpenTelemetry::Trace.current_span).to eq(OpenTelemetry::Trace::Span::INVALID)
+      end
+
+      specify 'errors, events and strings that are not valid UTF-8' do
+        OpenTelemetry.tracer_provider = otel_provider
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+        end
+        other_client = RedisQueuedLocks::Client.new(redis)
+        other_client.lock('otel.held', ttl: 10_000)
+
+        expect { client.lock!('otel.held', fail_fast: true) }.to raise_error(
+          RedisQueuedLocks::LockAlreadyObtainedError
+        )
+        spans = otel_spans.call
+        lock_span = spans['redis_queued_locks.lock']
+        expect(lock_span.status.code).to eq(OpenTelemetry::Trace::Status::ERROR)
+        expect(lock_span.attributes).to include(
+          'redis_queued_locks.acquired' => false, 'redis_queued_locks.result' => 'fail_fast_no_try'
+        )
+        expect(lock_span.events.map(&:name)).to eq(['exception'])
+        expect(lock_span.events.first.attributes).to include(
+          'exception.type' => 'RedisQueuedLocks::LockAlreadyObtainedError'
+        )
+        acquire_span = spans['redis_queued_locks.lock.acquire']
+        expect(acquire_span.events.map(&:name)).to eq(%w[lock_try_failed exception])
+        expect(acquire_span.events.first.attributes).to eq({
+          'redis_queued_locks.lock_key' => 'rql:lock:otel.held',
+          'redis_queued_locks.try_number' => 1,
+          'redis_queued_locks.result' => 'fail_fast_no_try'
+        })
+
+        # NOTE: a failure result is not an error
+        otel_exporter.reset
+        client.lock('otel.held', fail_fast: true)
+        expect(otel_exporter.finished_spans.map { |span| span.status.code }.uniq).to eq(
+          [OpenTelemetry::Trace::Status::UNSET]
+        )
+
+        # NOTE: Strings that are not valid UTF-8 (a binary lock name) are recorded inspected
+        otel_exporter.reset
+        binary_lock_name = "otel.\xFF".b
+        client.lock_series(binary_lock_name, 'otel.series', ttl: 10_000) { nil }
+        expect(otel_spans.call['redis_queued_locks.lock_series'].attributes).to include(
+          'redis_queued_locks.lock_keys' => [
+            RedisQueuedLocks::Resource.prepare_lock_key(binary_lock_name).inspect,
+            'rql:lock:otel.series'
+          ]
+        )
+        other_client.clear_locks
+        expect(client.keys).to be_empty
+      end
+
+      specify 'a span not sampled by OpenTelemetry: nothing is recorded, the context is restored' do
+        provider = OpenTelemetry::SDK::Trace::TracerProvider.new(
+          sampler: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF
+        )
+        provider.add_span_processor(
+          OpenTelemetry::SDK::Trace::Export::SimpleSpanProcessor.new(otel_exporter)
+        )
+        OpenTelemetry.tracer_provider = provider
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+          config['trace_lock_try'] = true
+        end
+
+        expect(client.lock('otel.off', ttl: 10_000) { :block_result }).to eq(:block_result)
+        expect { client.lock('otel.off', ttl: 10_000) { raise(ZeroDivisionError) } }.to raise_error(
+          ZeroDivisionError
+        )
+        expect(otel_exporter.finished_spans).to be_empty
+        expect(OpenTelemetry::Trace.current_span).to eq(OpenTelemetry::Trace::Span::INVALID)
+      end
+
+      specify 'ParentBasedSampler: the sampling decision of the current trace' do
+        sampler = RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler
+        off_provider = OpenTelemetry::SDK::Trace::TracerProvider.new(
+          sampler: OpenTelemetry::SDK::Trace::Samplers::ALWAYS_OFF
+        )
+        otel_provider.tracer('app').in_span('sampled') do
+          expect(sampler.sampling_happened?(0)).to eq(true)
+        end
+        off_provider.tracer('app').in_span('not sampled') do
+          expect(sampler.sampling_happened?(100)).to eq(false)
+        end
+
+        # NOTE: RQL operations follow the traces of the application (the root ones: the percent)
+        otel_exporter.reset
+        OpenTelemetry.tracer_provider = otel_provider
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
+          config['trace_sampling_enabled'] = true
+          config['trace_sampling_percent'] = 0
+          config['trace_sampler'] = sampler
+        end
+        client.lock('otel.parent', ttl: 10_000) { nil }
+        expect(otel_exporter.finished_spans).to be_empty
+        otel_provider.tracer('app').in_span('app.request') do
+          client.lock('otel.parent', ttl: 10_000) { nil }
+        end
+        expect(otel_spans.call.keys).to include('app.request', 'redis_queued_locks.lock')
+
+        # NOTE: without a trace: the percent sampler (one of 100 equally probable values)
+        allow(SecureRandom).to receive(:rand).and_call_original
+        allow(SecureRandom).to receive(:rand).with(100).and_return(15)
+        expect(sampler.sampling_happened?(15)).to eq(false)
+        expect(sampler.sampling_happened?(16)).to eq(true)
+      end
+    end
   end
 
   describe 'lock request priorities' do
@@ -8276,7 +9133,9 @@ RSpec.shared_examples 'redis_queued_locks' do
           client.config['lock_index_enabled'],
           client.config['logger'], client.config['instrumenter'], nil,
           false, 15, RedisQueuedLocks::Logging::Sampler, false,
-          false, 15, RedisQueuedLocks::Instrument::Sampler, false
+          false, 15, RedisQueuedLocks::Instrument::Sampler, false,
+          RedisQueuedLocks::Tracing::VoidTracer,
+          false, 15, RedisQueuedLocks::Tracing::Sampler, false
         )
       end.to raise_error(RedisQueuedLocks::ArgumentError, /rw_mode/)
       # NOTE: (RBS) a type-invalid value (`nil` for `bool all_read_locks`) can't reach the runtime
@@ -8288,7 +9147,9 @@ RSpec.shared_examples 'redis_queued_locks' do
             client.config['lock_index_enabled'],
             client.config['logger'], client.config['instrumenter'], nil,
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
-            false, 15, RedisQueuedLocks::Instrument::Sampler, false
+            false, 15, RedisQueuedLocks::Instrument::Sampler, false,
+            RedisQueuedLocks::Tracing::VoidTracer,
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false
           )
         end.to raise_error(RedisQueuedLocks::ArgumentError, /all_read_locks/)
         # NOTE: `all_read_locks` is ignored for `:write` mode
@@ -8298,7 +9159,9 @@ RSpec.shared_examples 'redis_queued_locks' do
             client.config['lock_index_enabled'],
             client.config['logger'], client.config['instrumenter'], nil,
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
-            false, 15, RedisQueuedLocks::Instrument::Sampler, false
+            false, 15, RedisQueuedLocks::Instrument::Sampler, false,
+            RedisQueuedLocks::Tracing::VoidTracer,
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false
           )
         ).to eq({ ok: false, result: :async_expire_or_no_lock })
       end
@@ -10303,7 +11166,8 @@ RSpec.shared_examples 'redis_queued_locks' do
             ['auto.fork.child'], 'child_acquirer', 'child_host',
             Process.clock_gettime(Process::CLOCK_MONOTONIC, :microsecond), 100, 100, nil,
             false, 0, RedisQueuedLocks::Logging::VoidLogger, false,
-            RedisQueuedLocks::Instrument::VoidNotifier, false, nil
+            RedisQueuedLocks::Instrument::VoidNotifier, false, nil,
+            RedisQueuedLocks::Tracing::VoidTracer, nil
           )
           leases = client.lock_keeper.instance_variable_get(:@leases).keys
           writer.write(Marshal.dump([leases.size, leases.first.equal?(child_lease)]))

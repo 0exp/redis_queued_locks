@@ -1,0 +1,11 @@
+module RedisQueuedLocks
+  module Tracing
+    module VoidTracer
+      # NOTE: (rbs test) not hooked: `Tracing.valid_interface?` introspects `#parameters` of these
+      #   methods, and a hooked method has the `(*rest, &block)` parameters;
+      %a{rbs:test:skip} def self.start_span: (String name, Hash[Symbol, untyped] attributes) -> nil
+      %a{rbs:test:skip} def self.add_event: (untyped span, String name, Hash[Symbol, untyped] attributes) -> void
+      %a{rbs:test:skip} def self.finish_span: (untyped span, Hash[Symbol, untyped] attributes, ::Exception? error) -> void
+    end
+  end
+end

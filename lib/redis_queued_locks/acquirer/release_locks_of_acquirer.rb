@@ -2,6 +2,7 @@
 
 # @api private
 # @since 2.1.0
+# @version 2.2.0
 # rubocop:disable Metrics/ModuleLength
 module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
   # @since 2.1.0
@@ -80,6 +81,17 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
     #   - marks the method that everything should be instrumneted
     #     despite the enabled instrumentation sampling;
     #   - makes sense when instrumentation sampling is enabled;
+    # @param tracer [#start_span,#add_event,#finish_span]
+    #   - the tracer of the span of the operation with the data of its instrumentation event
+    #     (`redis_queued_locks.release_locks_of_acquirer`, see `RedisQueuedLocks::Tracing`);
+    # @param trace_sampling_enabled [Boolean]
+    #   - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+    # @param trace_sampling_percent [Integer]
+    #   - the percent of cases that should be traced;
+    # @param trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+    #   - the sampler that decides should be RQL case traced or not;
+    # @param trace_sample_this [Boolean]
+    #   - marks the method that everything should be traced despite the enabled trace sampling;
     # @return [Hash<Symbol,Any>]
     #   Format: {
     #     ok: true,
@@ -92,6 +104,7 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
     #
     # @api private
     # @since 2.1.0
+    # @version 2.2.0
     # rubocop:disable Metrics/MethodLength
     def release_locks_of_acquirer(
       refused_acquirer_id,
@@ -109,7 +122,12 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
       if !refused_acquirer_id.is_a?(::String) || refused_acquirer_id.empty?
         raise(
@@ -134,23 +152,51 @@ module RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer
         )
       end
 
+      # NOTE: (tracing) the span of the whole operation (the data of its instrumentation event):
+      #   started before the work, finished after the work (with the error that leaves it);
+      trace_sampled = RedisQueuedLocks::Tracing.should_trace?(
+        tracer, trace_sampling_enabled, trace_sample_this, trace_sampling_percent, trace_sampler
+      )
+      trace_span = run_non_critical do
+        tracer.start_span('redis_queued_locks.release_locks_of_acquirer', {
+          acq_id: refused_acquirer_id
+        })
+      end if trace_sampled
+      # @type var trace_error: ::Exception?
+      trace_error = nil
       rel_start_time = clock_gettime
-
-      # steep:ignore:start
-      fully_release_locks_of_acquirer(
-        refused_acquirer_id,
-        redis,
-        lock_scan_size,
-        queue_scan_size,
-        lock_index_enabled
-      ) => { ok:, result: }
-      # steep:ignore:end
+      # @type var rel_end_time: Integer
+      begin
+        # steep:ignore:start
+        fully_release_locks_of_acquirer(
+          refused_acquirer_id,
+          redis,
+          lock_scan_size,
+          queue_scan_size,
+          lock_index_enabled
+        ) => { ok:, result: }
+        # steep:ignore:end
+        # NOTE: the time of the operation is the time of its work (the span is finished after it);
+        rel_end_time = clock_gettime
+      rescue ::StandardError, ::Timeout::ExitException => error
+        trace_error = error
+        raise
+      ensure
+        run_non_critical do
+          trace_attributes =
+            if result
+              { rel_key_cnt: result[:rel_key_cnt], tch_queue_cnt: result[:tch_queue_cnt] }
+            else
+              RedisQueuedLocks::Tracing::NO_ATTRIBUTES
+            end
+          tracer.finish_span(trace_span, trace_attributes, trace_error)
+        end if trace_span
+      end
 
       # @type var ok: bool
       # @type var result: Hash[Symbol,Integer]
 
       time_at = Time.now.to_f
-      rel_end_time = clock_gettime
       rel_time = ((rel_end_time - rel_start_time) / 1_000.0).ceil(2)
 
       log_sampled = RedisQueuedLocks::Logging.should_log?(

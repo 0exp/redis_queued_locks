@@ -1,6 +1,6 @@
 ---
 name: rql-code-review
-description: Code review of redis_queued_locks changes against the project's own invariants and conventions (WATCH/MULTI lock safety, read/write key families and the order between modes, lock request priority bands and their head-driven dead request cleanup, the lock index superset invariant in both lookup modes, one-pass iteration, operation-module independence, long explicit argument lists, log/instrumentation visitors, RBS/Steep, docs sync). Use when the user asks to review / code-review (ревью, код-ревью, проверь изменения) a branch, diff, commit range, PR, staged changes or files of this repository. Also run it automatically on the uncommitted changes when a task in this repository is done and ready to commit, right before asking about the commit (never earlier). Spec files (*_spec.rb) are exempt from style/principle checks until the suite rework; only the coverage of the changed library behavior is checked.
+description: Code review of redis_queued_locks changes against the project's own invariants and conventions (WATCH/MULTI lock safety, read/write key families and the order between modes, lock request priority bands and their head-driven dead request cleanup, the lock index superset invariant in both lookup modes, one-pass iteration, operation-module independence, long explicit argument lists, log/instrumentation/trace visitors and spans, RBS/Steep, docs sync). Use when the user asks to review / code-review (ревью, код-ревью, проверь изменения) a branch, diff, commit range, PR, staged changes or files of this repository. Also run it automatically on the uncommitted changes when a task in this repository is done and ready to commit, right before asking about the commit (never earlier). Spec files (*_spec.rb) are exempt from style/principle checks until the suite rework; only the coverage of the changed library behavior is checked.
 argument-hint: "[uncommitted | base..head | <commit> | pr <N> | staged | <paths...>]"
 ---
 
@@ -65,7 +65,7 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
 | `lib/redis_queued_locks/acquirer/**` | + `acquirer.md`, `arguments.md`, `visitors.md` |
 | `client.rb`, `config.rb`, `swarm.rb` | + `arguments.md` |
 | `swarm/**`, `sig/redis_queued_locks/swarm/**` | + `swarm.md` |
-| `logging/**`, `instrument/**` | + `visitors.md` |
+| `logging/**`, `instrument/**`, `tracing.rb`, `tracing/**`, `lock_keeper/*_visitor.rb` | + `visitors.md` |
 | `sig/**`, `Steepfile`, `rbs_collection.yaml` | `type-checking.md` |
 | `spec/**` | `tests.md` (coverage expectations only, see §3) |
 | `CHANGELOG.md` | `changelog.md` |
@@ -122,7 +122,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
    writes without `describe 'lock index'` examples (`acquirer.md#16`); a changed pipeline layout without an updated
    `lock state pipeline layout` spec (`acquirer.md#15`); a touched obtaining transaction that the spec
    `the lock obtaining transaction indexes the lock` no longer exercises (it drops the index entry right before the
-   obtaining `MULTI`); a new log/instrumentation event without a fake logger/notifier assertion (`visitors.md#11`).
+   obtaining `MULTI`); a new log/instrumentation event without a fake logger/notifier assertion, a new span, span event or span
+   attribute without a fake tracer assertion of `describe 'tracing'` (`visitors.md#11`, `tests.md#5`).
 2. A changed spec that asserts behavior contradicting the overview/rules, or that can't fail for the behavior
    it claims to check (vacuous expectation, expectation never reached).
 
@@ -310,7 +311,7 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Lifecycle names and semantics identical in both bases (`#7`); a new element is registered everywhere (`#3`);
   status shapes `{ running:, state: }` with `'non_initialized'` and their RBS (`#10`).
 
-### H. Logging and instrumentation (`visitors.md`)
+### H. Logging, instrumentation and tracing (`visitors.md`)
 - Logs/events of `AcquireLock`, `LockSeries` and their mixins go through visitor methods (`#1`); mutation
   modules write one log line and one event inline inside `run_non_critical`, gated by `log_sampled`/`instr_sampled`
   (`acquirer.md#9`).
@@ -325,7 +326,14 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Parameter order: port, sampled flag, extra gates, `lock_key`, data; `rw_mode` after `access_strategy` (logs) or
   after `lock_key` (instrumentation), user `instrument` last (`#6`). `rw_mode` is the requested mode in
   `AcquireLock`/`TryToLock`/`DequeueFromLockQueue`, the held mode in `YieldExpire`, the series mode in `LockSeries`.
-- Sampling decided once per operation (`Logging.should_log?` / `Instrument.should_instrument?`) and passed down (`#7`).
+- Sampling decided once per operation (`Logging.should_log?` / `Instrument.should_instrument?` / `Tracing.should_trace?`) and passed down (`#7`; tracing: the span is the decision, children/events start only under a non-`nil` span).
+- Tracing (`#15`, overview "Tracing", `logic.md#16`): spans/events of `AcquireLock`, `LockSeries`, `LockKeeper` only through the
+  `TraceVisitor`s; a mutation operation without its span (named after its event, around the `fully_*` call, finished in
+  `ensure` with the error that leaves it); spans finished out of the reverse start order (OpenTelemetry context `detach` is
+  LIFO); a keeper span per tick or a span started in the keeper thread; an error status for a failure result or an internal
+  timeout (`RedisQueuedLocks::Exception`); `rescue Exception` around user code to capture the error; attribute Hashes built
+  before the guard (an allocation without a span); a tracer call outside `rescue nil`/`run_non_critical`; a `Client` method
+  that changes keys without `tracer:`/`trace_*` keywords; a new span/event/attribute missing in README `### Trace Spans`.
 - Event names and payload keys are public API: no rename/removal without the user's request; no new event on
   the default write success path (`#13`); new or changed log keys/payload keys go to README `## Logging` /
   `### Instrumentation Events` and CHANGELOG (`#14`).

@@ -1,0 +1,12 @@
+module RedisQueuedLocks
+  module Tracing
+    module OpenTelemetry
+      class SpanHandle
+        attr_reader otel_span: ::OpenTelemetry::Trace::Span
+        attr_reader context_token: untyped
+
+        def initialize: (::OpenTelemetry::Trace::Span otel_span, untyped context_token) -> void
+      end
+    end
+  end
+end

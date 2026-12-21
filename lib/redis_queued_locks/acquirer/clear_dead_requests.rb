@@ -2,7 +2,7 @@
 
 # @api private
 # @since 1.0.0
-# @version 1.22.0
+# @version 2.2.0
 # rubocop:disable Metrics/ModuleLength
 module RedisQueuedLocks::Acquirer::ClearDeadRequests
   # @since 1.21.0
@@ -49,11 +49,22 @@ module RedisQueuedLocks::Acquirer::ClearDeadRequests
     # @param instr_sampling_percent [Integer]
     # @param instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
     # @param instr_sample_this [Boolean]
+    # @param tracer [#start_span,#add_event,#finish_span]
+    #   - the tracer of the span of the operation with the data of its instrumentation event
+    #     (`redis_queued_locks.clear_dead_requests`, see `RedisQueuedLocks::Tracing`);
+    # @param trace_sampling_enabled [Boolean]
+    #   - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+    # @param trace_sampling_percent [Integer]
+    #   - the percent of cases that should be traced;
+    # @param trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+    #   - the sampler that decides should be RQL case traced or not;
+    # @param trace_sample_this [Boolean]
+    #   - marks the method that everything should be traced despite the enabled trace sampling;
     # @return [Hash<Symbol,Boolean|Hash<Symbol,Set<String>>>]
     #
     # @api private
     # @since 1.0.0
-    # @version 1.22.0
+    # @version 2.2.0
     # rubocop:disable Metrics/MethodLength
     def clear_dead_requests(
       redis_client,
@@ -71,7 +82,12 @@ module RedisQueuedLocks::Acquirer::ClearDeadRequests
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
       # NOTE: (arguments) the same ranges as the config keys: zero/negative sizes fail SCAN/ZSCAN
       #   (`COUNT 0`) and the batching, a non-positive dead ttl drops all lock requests;
@@ -94,12 +110,40 @@ module RedisQueuedLocks::Acquirer::ClearDeadRequests
         )
       end
 
-      rel_start_time = clock_gettime
-      processed_queues = fully_clear_dead_requests(
-        redis_client, scan_size, dead_ttl, by_priority, lock_index_enabled
+      # NOTE: (tracing) the span of the whole operation (the data of its instrumentation event):
+      #   started before the work, finished after the work (with the error that leaves it);
+      trace_sampled = RedisQueuedLocks::Tracing.should_trace?(
+        tracer, trace_sampling_enabled, trace_sample_this, trace_sampling_percent, trace_sampler
       )
+      trace_span = run_non_critical do
+        tracer.start_span('redis_queued_locks.clear_dead_requests', { dead_ttl: })
+      end if trace_sampled
+      # @type var trace_error: ::Exception?
+      trace_error = nil
+      # @type var processed_queues: Set[String]
+      rel_start_time = clock_gettime
+      # @type var rel_end_time: Integer
+      begin
+        processed_queues = fully_clear_dead_requests(
+          redis_client, scan_size, dead_ttl, by_priority, lock_index_enabled
+        )
+        # NOTE: the time of the operation is the time of its work (the span is finished after it);
+        rel_end_time = clock_gettime
+      rescue ::StandardError, ::Timeout::ExitException => error
+        trace_error = error
+        raise
+      ensure
+        run_non_critical do
+          trace_attributes =
+            if processed_queues
+              { prc_queue_cnt: processed_queues.size }
+            else
+              RedisQueuedLocks::Tracing::NO_ATTRIBUTES
+            end
+          tracer.finish_span(trace_span, trace_attributes, trace_error)
+        end if trace_span
+      end
       time_at = Time.now.to_f
-      rel_end_time = clock_gettime
       rel_time = ((rel_end_time - rel_start_time) / 1_000.0).ceil(2)
 
       log_sampled = RedisQueuedLocks::Logging.should_log?(

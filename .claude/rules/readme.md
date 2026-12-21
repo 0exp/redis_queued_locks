@@ -19,6 +19,7 @@ Paired with `logic.md#12`: that rule says *when* README changes (in the same cha
    - a new/changed `Client` keyword or default: the signature and the keyword list of every method section that takes it (`#lock`, `#lock!`, `#lock_series`, ...);
    - a new config option (`setting` in `config.rb`): its commented entry in the `### Configuration` block (default, meaning, valid values, the same order and grouping as `config.rb`); defaults always equal the `config.rb` ones (the exception until the swarm docs rework: the `swarm.*` keys, rule 9);
    - new/changed log events and keys, instrumentation events and payload keys: `## Logging` / `### Instrumentation Events` (`visitors.md#14`; events also get their TOC line);
+   - new/changed spans, span events and span attributes, tracer options: `## Tracing` (`### Tracing Configuration`, `### Trace Spans`; `visitors.md#14`, `#15`);
    - new public errors and documented limitations: the method/feature section that raises or has them;
    - a fundamentally new feature (`*Brand New Feature*` of `changelog.md#8`): its own `##` section + TOC lines (with its subsections) + a mention in the intro "Supports ..." / "Provides ..." line with a link to the section;
    - the result shapes and examples of changed operations (read/write data, lock index, priorities: the shapes shown must be the real ones).

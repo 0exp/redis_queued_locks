@@ -2,10 +2,11 @@
 
 # @api private
 # @since 1.3.0
-# @version 1.24.0
+# @version 2.2.0
 # rubocop:disable Metrics/ModuleLength
 module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   require_relative 'yield_expire/log_visitor'
+  require_relative 'yield_expire/trace_visitor'
 
   # @return [String]
   #
@@ -77,6 +78,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   # @param try_start_time [Integer] The start of the successful attempt (`clock_gettime`).
   # @param instrumenter [#notify] See `RedisQueuedLocks::LockKeeper`.
   # @param instrument [NilClass,Any] See `RedisQueuedLocks::LockKeeper`.
+  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param lock_span [Any,NilClass]
+  #   The span of the `lock` invocation (`nil`: not traced): the hold and the release spans are its
+  #   children.
   # @yield Custom logic that should be invoked under the obtained lock.
   # @yieldparam lease [RedisQueuedLocks::LockKeeper::LockLease]
   #   The lease of an auto extended block of code (only for a block with arguments).
@@ -85,8 +90,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
   #
   # @api private
   # @since 1.3.0
-  # @version 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
+  # rubocop:disable Metrics/BlockNesting
   def yield_expire(
     redis,
     logger,
@@ -116,6 +122,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
     try_start_time,
     instrumenter,
     instrument,
+    tracer,
+    lock_span,
     &block
   )
     initial_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
@@ -123,8 +131,17 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
     lock_lease = nil
     # @type var lease_handle: RedisQueuedLocks::LockKeeper::LockLease?
     lease_handle = nil
+    # @type var hold_span: untyped
+    hold_span = nil
+    # @type var hold_error: ::Exception?
+    hold_error = nil
 
     if block
+      # NOTE: (tracing) the span of the block of code: before the lease (the keeper reports to it)
+      hold_span = TraceVisitor.start_lock_hold(
+        tracer, lock_span, lock_key, rw_mode, timed, auto_extend, max_hold_time_during_auto_extend
+      )
+
       # NOTE: (auto extension) inside the `ensure` scope of the lock release: the lease of an
       #   interrupted method is dropped by the keeper (the released lock is not found);
       if auto_extend
@@ -149,7 +166,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
           log_sampled,
           instrumenter,
           instr_sampled,
-          instrument
+          instrument,
+          tracer,
+          hold_span
         )
         # NOTE: (auto extension) the block of code gets its lease when it takes an argument (no
         #   object for a block without arguments, a lambda without parameters gets no argument);
@@ -178,56 +197,87 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
         yield
       end
     end
+  rescue ::StandardError, ::Timeout::ExitException => error
+    # NOTE: (tracing) the error that leaves the block of code (the hold span);
+    hold_error = error
+    raise
   ensure
     # NOTE: (auto extension) the lock keeper should not report the released lock as a lost one;
     lock_keeper.forget(lock_lease) if lock_lease
 
-    if should_expire # TODO: comment all cases/examples when should_expire is true
-      LogVisitor.expire_lock(
-        logger, log_sampled, lock_key,
-        queue_ttl, acquirer_id, host_id, access_strategy, rw_mode
+    # NOTE: (tracing) after `#forget`: the keeper does not report to the finished span;
+    if hold_span
+      TraceVisitor.finish_lock_hold(
+        tracer, hold_span, lock_lease&.auto_extensions, lock_lease&.lost?,
+        lock_lease&.hold_stopped?, hold_error
       )
-      if rw_mode == :read
-        # NOTE: release only the read lock of the current acquirer (other readers keep working)
-        redis.multi do |transact|
-          transact.call('ZREM', lock_readers_key, acquirer_id)
-          transact.call('DEL', read_lock_key)
-        end
-      elsif lock_lease
-        # NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
-        redis.call('EVAL', RELEASE_OWN_LOCK, 1, lock_key, acquirer_id)
-      else
-        redis.call('EXPIRE', lock_key, '0')
-      end
-    elsif should_decrease # TODO: comment all cases/examples when should_expire is true
-      finish_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
-      # @type var initial_time: Integer
-      spent_time = (finish_time - initial_time)
-      # @type var ttl: Integer
-      decreased_ttl = ttl - spent_time - RedisQueuedLocks::Resource::REDIS_TIMESHIFT_ERROR
+    end
 
-      if decreased_ttl > 0
-        LogVisitor.decrease_lock(
-          logger, log_sampled, lock_key,
-          decreased_ttl, queue_ttl, acquirer_id, host_id, access_strategy, rw_mode
-        )
-        if rw_mode == :read
-          # NOTE:
-          #   - decrease the read lock expiration of the current acquirer;
-          #   - XX => do nothing if the read lock is already expired and removed from the registry;
-          #   - the read lock data TTL is not decreased (it is not used without the read lock);
-          redis.call('ZADD', lock_readers_key, 'XX', 'INCR', -decreased_ttl, acquirer_id)
-        elsif lock_lease
-          redis.call('EVAL', DECREASE_OWN_LOCK_PTTL, 1, lock_key, acquirer_id, decreased_ttl)
-        else
-          # NOTE:# NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
-          redis.call('EVAL', DECREASE_LOCK_PTTL, 1, lock_key, decreased_ttl)
-          # TODO: upload scripts to the redis
+    if should_expire || should_decrease
+      release_span = TraceVisitor.start_lock_release(
+        tracer, lock_span, lock_key, rw_mode, should_expire ? :expire : :decrease,
+        rw_mode == :read || lock_lease != nil
+      )
+      # @type var release_error: ::Exception?
+      release_error = nil
+      decreased_ttl = nil
+
+      begin
+        if should_expire # TODO: comment all cases/examples when should_expire is true
+          LogVisitor.expire_lock(
+            logger, log_sampled, lock_key,
+            queue_ttl, acquirer_id, host_id, access_strategy, rw_mode
+          )
+          if rw_mode == :read
+            # NOTE: release only the read lock of the current acquirer (other readers keep working)
+            redis.multi do |transact|
+              transact.call('ZREM', lock_readers_key, acquirer_id)
+              transact.call('DEL', read_lock_key)
+            end
+          elsif lock_lease
+            # NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
+            redis.call('EVAL', RELEASE_OWN_LOCK, 1, lock_key, acquirer_id)
+          else
+            redis.call('EXPIRE', lock_key, '0')
+          end
+        else # TODO: comment all cases/examples when should_decrease is true
+          finish_time = ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :millisecond)
+          # @type var initial_time: Integer
+          spent_time = (finish_time - initial_time)
+          # @type var ttl: Integer
+          decreased_ttl = ttl - spent_time - RedisQueuedLocks::Resource::REDIS_TIMESHIFT_ERROR
+
+          if decreased_ttl > 0
+            LogVisitor.decrease_lock(
+              logger, log_sampled, lock_key,
+              decreased_ttl, queue_ttl, acquirer_id, host_id, access_strategy, rw_mode
+            )
+            if rw_mode == :read
+              # NOTE:
+              #   - decrease the read lock expiration of the current acquirer;
+              #   - XX => do nothing if the read lock is already expired and removed from the
+              #     registry;
+              #   - the read lock data TTL is not decreased (it is not used without the read lock);
+              redis.call('ZADD', lock_readers_key, 'XX', 'INCR', -decreased_ttl, acquirer_id)
+            elsif lock_lease
+              redis.call('EVAL', DECREASE_OWN_LOCK_PTTL, 1, lock_key, acquirer_id, decreased_ttl)
+            else
+              # NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
+              redis.call('EVAL', DECREASE_LOCK_PTTL, 1, lock_key, decreased_ttl)
+              # TODO: upload scripts to the redis
+            end
+          end
         end
+      rescue ::StandardError, ::Timeout::ExitException => error
+        release_error = error
+        raise
+      ensure
+        TraceVisitor.finish_lock_release(tracer, release_span, decreased_ttl, release_error)
       end
     end
   end
   # rubocop:enable Metrics/MethodLength
+  # rubocop:enable Metrics/BlockNesting
 
   private
 

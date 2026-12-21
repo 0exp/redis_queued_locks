@@ -60,7 +60,10 @@ module RedisQueuedLocks
           bool retry_attempt,
           Hash[Symbol,untyped] acq_process,
           bool log_sampled,
-          bool instr_sampled
+          bool instr_sampled,
+          RQL::tracerObj tracer,
+          untyped? trace_span,
+          bool trace_lock_try
         ) -> { ok: bool, result: Symbol|Hash[Symbol,untyped] }
 
         private
@@ -299,7 +302,10 @@ module RedisQueuedLocks
           bool lock_index_enabled,
           Integer lock_index_grace_period,
           bool fail_fast,
-          RQL::accessStrategy access_strategy
+          RQL::accessStrategy access_strategy,
+          RQL::tracerObj tracer,
+          untyped? trace_span,
+          bool trace_lock_try
         ) -> (lockObstacle | :fail_fast_no_try)?
       end
     end

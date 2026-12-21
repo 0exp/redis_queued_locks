@@ -32,10 +32,12 @@
 #
 # @api private
 # @since 1.24.0
+# @version 2.2.0
 # rubocop:disable Metrics/ClassLength
 class RedisQueuedLocks::LockKeeper
   require_relative 'lock_keeper/log_visitor'
   require_relative 'lock_keeper/instr_visitor'
+  require_relative 'lock_keeper/trace_visitor'
   require_relative 'lock_keeper/lease'
   require_relative 'lock_keeper/lock_lease'
 
@@ -248,10 +250,14 @@ class RedisQueuedLocks::LockKeeper
   # @param instrumenter [#notify]
   # @param instr_sampled [Boolean]
   # @param instrument [NilClass,Any]
+  # @param tracer [#start_span,#add_event,#finish_span]
+  # @param trace_span [Any,NilClass]
+  #   The span of the block of code (`nil`: not traced): the keeper reports its events to it.
   # @return [RedisQueuedLocks::LockKeeper::Lease]
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def keep(
     lock_keys,
@@ -271,7 +277,9 @@ class RedisQueuedLocks::LockKeeper
     log_sampled,
     instrumenter,
     instr_sampled,
-    instrument
+    instrument,
+    tracer,
+    trace_span
   )
     lease = Lease.new(
       lock_keys,
@@ -291,7 +299,9 @@ class RedisQueuedLocks::LockKeeper
       log_sampled,
       instrumenter,
       instr_sampled,
-      instrument
+      instrument,
+      tracer,
+      trace_span
     )
 
     sync.synchronize do
@@ -805,6 +815,8 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
+  # rubocop:disable Metrics/MethodLength
   def stop_hold(lease, time)
     # @type var status: Symbol
     status = sync.synchronize do
@@ -832,9 +844,14 @@ class RedisQueuedLocks::LockKeeper
         lease.instrumenter, lease.instr_sampled, lock_key, lease.rw_modes[lock_index],
         lease.max_hold_time_during_auto_extend, lease.acquirer_id, lease.host_id, lease.instrument
       )
+      TraceVisitor.lock_hold_limit_reached(
+        lease.tracer, lease.trace_span, lock_key, lease.rw_modes[lock_index],
+        lease.max_hold_time_during_auto_extend
+      )
     end
     status
   end
+  # rubocop:enable Metrics/MethodLength
 
   # @param lease [RedisQueuedLocks::LockKeeper::Lease]
   # @param lock_index [Integer]
@@ -844,6 +861,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   def report_extended_lock(lease, lock_index, time, rem_ttl)
     LogVisitor.lock_auto_extended(
       lease.logger, lease.log_sampled, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
@@ -854,6 +872,8 @@ class RedisQueuedLocks::LockKeeper
       lease.rw_modes[lock_index], lease.extension_ttl_at(time), rem_ttl, lease.acquirer_id,
       lease.host_id, lease.instrument
     )
+    # NOTE: (tracing) the extensions are counted (the attribute of the span of the block of code)
+    lease.count_auto_extension if lease.trace_span
   end
 
   # @param lease [RedisQueuedLocks::LockKeeper::Lease]
@@ -863,6 +883,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   def report_failed_extension(lease, time, error)
     lease.schedule_extension(
       time + [lease.extension_interval / extension_retry_ratio, 1].max
@@ -880,6 +901,10 @@ class RedisQueuedLocks::LockKeeper
         lease.extension_ttl_at(time), lease.acquirer_id, lease.host_id, error.class.name.to_s,
         lease.instrument
       )
+      TraceVisitor.lock_auto_extension_failed(
+        lease.tracer, lease.trace_span, lock_key, lease.rw_modes[lock_index],
+        lease.extension_ttl_at(time), error.class.name.to_s
+      )
     end
   end
 
@@ -890,7 +915,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
-  # @version 2.1.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def report_lost_lock(lease, lock_index, time)
     interrupts_caller = false
@@ -931,6 +956,10 @@ class RedisQueuedLocks::LockKeeper
       lease.rw_modes[lock_index], lease.acquirer_id, lease.host_id, time - lease.started_at,
       lease.instrument
     )
+    TraceVisitor.auto_extended_lock_lost(
+      lease.tracer, lease.trace_span, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
+      time - lease.started_at
+    )
     return unless interrupts_caller
 
     raise(
@@ -949,6 +978,7 @@ class RedisQueuedLocks::LockKeeper
   #
   # @api private
   # @since 1.24.0
+  # @version 2.2.0
   def report_held_lock(lease, lock_index, time, hold_time, rem_ttl)
     LogVisitor.lock_hold_limit_extended(
       lease.logger, lease.log_sampled, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
@@ -959,6 +989,10 @@ class RedisQueuedLocks::LockKeeper
       lease.instrumenter, lease.instr_sampled, lease.lock_keys[lock_index],
       lease.rw_modes[lock_index], hold_time, lease.hold_time_left(time),
       lease.extension_ttl_at(time), rem_ttl, lease.acquirer_id, lease.host_id, lease.instrument
+    )
+    TraceVisitor.lock_hold_limit_extended(
+      lease.tracer, lease.trace_span, lease.lock_keys[lock_index], lease.rw_modes[lock_index],
+      hold_time, lease.hold_time_left(time), lease.extension_ttl_at(time), rem_ttl
     )
   end
 

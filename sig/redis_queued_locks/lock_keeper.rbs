@@ -51,7 +51,9 @@ module RedisQueuedLocks
       bool log_sampled,
       RQL::instrObj instrumenter,
       bool instr_sampled,
-      untyped? instrument
+      untyped? instrument,
+      RQL::tracerObj tracer,
+      untyped? trace_span
     ) -> Lease
 
     def interrupt_timed_block: (Lease lease) -> void

@@ -2,7 +2,7 @@
 
 # @api public
 # @since 1.0.0
-# @version 1.24.0
+# @version 2.2.0
 # rubocop:disable Metrics/ClassLength
 class RedisQueuedLocks::Client
   # @return [RedisClient]
@@ -407,6 +407,35 @@ class RedisQueuedLocks::Client
   #   - marks the method that everything should be instrumneted
   #     despite the enabled instrumentation sampling;
   #   - makes sense when instrumentation sampling is enabled;
+  # @option tracer [#start_span,#add_event,#finish_span]
+  #   - Custom tracer that will receive the spans of RQL logic (see the "Tracing" section of docs);
+  #   - See `RedisQueuedLocks::Tracing::OpenTelemetry` (OpenTelemetry) for example;
+  #   - pre-configured in `config['tracer']` with void tracer (`RedisQueuedLocks::Tracing::VoidTracer`);
+  # @option trace_lock_try [Boolean]
+  #   - should be traced each try of lock acquiring with its own span (a lot of spans can be
+  #     generated depending on your retry configurations);
+  #   - see `config['trace_lock_try']`;
+  # @option trace_sampling_enabled [Boolean]
+  #   - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+  #   - disabled by default;
+  #   - works in tandem with <config['trace_sampling_percent']> and <config['trace_sampler']>;
+  # @option trace_sampling_percent [Integer]
+  #   - the percent of cases that should be traced;
+  #   - take an effect when <config['trace_sampling_enabled']> is true;
+  #   - works in tandem with <config['trace_sampling_enabled']> and <config['trace_sampler']>
+  #     configs;
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  #   - percent-based trace sampler that decides should be RQL case traced or not;
+  #   - works in tandem with <config['trace_sampling_enabled']> and
+  #     <config['trace_sampling_percent']> configs;
+  #   - `RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler` follows the sampling
+  #     decision of the current OpenTelemetry trace (the percent is used for root operations only);
+  #   - you can provide your own trace sampler that should realize
+  #     `sampling_happened?(percent) => boolean` interface
+  #     (see `RedisQueuedLocks::Tracing::Sampler` for example);
+  # @option trace_sample_this [Boolean]
+  #   - marks the method that everything should be traced despite the enabled trace sampling;
+  #   - makes sense when trace sampling is enabled;
   # @yield A block of code that should be executed after the successfully acquired lock.
   # @yieldparam lease [RedisQueuedLocks::LockKeeper::LockLease]
   #   The lease of an auto extended block of code (`auto_extend: true`, a block with arguments).
@@ -417,7 +446,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def lock(
     lock_name,
@@ -453,6 +482,12 @@ class RedisQueuedLocks::Client
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
     instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_lock_try: config['trace_lock_try'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false,
     &block
   )
     RedisQueuedLocks::Acquirer::AcquireLock.acquire_lock(
@@ -497,6 +532,12 @@ class RedisQueuedLocks::Client
       instr_sampling_percent:,
       instr_sampler:,
       instr_sample_this:,
+      tracer:,
+      trace_lock_try:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
       &block
     )
   end
@@ -537,7 +578,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.16.0
-  # @version 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def lock_series(
     *lock_names,
@@ -574,6 +615,12 @@ class RedisQueuedLocks::Client
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
     instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_lock_try: config['trace_lock_try'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false,
     &block
   )
     RedisQueuedLocks::Acquirer::LockSeries.lock_series(
@@ -619,6 +666,12 @@ class RedisQueuedLocks::Client
       instr_sampling_percent:,
       instr_sampler:,
       instr_sample_this:,
+      tracer:,
+      trace_lock_try:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
       &block
     )
   end
@@ -628,7 +681,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.16.0
-  # @version 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def lock_series!(
     *lock_names,
@@ -664,6 +717,12 @@ class RedisQueuedLocks::Client
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
     instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_lock_try: config['trace_lock_try'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false,
     &block
   )
     lock_series(
@@ -701,6 +760,12 @@ class RedisQueuedLocks::Client
       instr_sampling_percent:,
       instr_sampler:,
       instr_sample_this:,
+      tracer:,
+      trace_lock_try:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
       &block
     )
   end
@@ -710,7 +775,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.24.0
+  # @version 2.2.0
   # rubocop:disable Metrics/MethodLength
   def lock!(
     lock_name,
@@ -745,6 +810,12 @@ class RedisQueuedLocks::Client
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
     instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_lock_try: config['trace_lock_try'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false,
     &block
   )
     lock(
@@ -781,6 +852,12 @@ class RedisQueuedLocks::Client
       instr_sampling_percent:,
       instr_sampler:,
       instr_sample_this:,
+      tracer:,
+      trace_lock_try:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
       &block
     )
   end
@@ -800,6 +877,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Any>]
   #   Format: {
   #     ok: true/false,
@@ -814,7 +896,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.21.0
+  # @version 2.2.0
   def unlock(
     lock_name,
     logger: config['logger'],
@@ -827,7 +909,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseLock.release_lock(
       redis_client,
@@ -843,7 +930,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_lock, :unlock
@@ -875,6 +967,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Any>]
   #   Format: {
   #     ok: true,
@@ -894,7 +991,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.18.0
-  # @version 1.21.0
+  # @version 2.2.0
   def unlock_read(
     lock_name,
     acquirer_id: nil,
@@ -909,7 +1006,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseReadLock.release_read_lock(
       redis_client,
@@ -925,7 +1027,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_read_lock, :unlock_read
@@ -1083,6 +1190,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Symbol|Hash<Symbol,Integer>>]
   #   - { ok: true, result: { extended_locks_count: Integer } } - the number of extended locks:
   #     `1` for the write lock and for the read lock of the current acquirer,
@@ -1091,7 +1203,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.0.0
-  # @version 1.23.0
+  # @version 2.2.0
   def extend_lock_ttl(
     lock_name,
     milliseconds,
@@ -1108,7 +1220,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ExtendLockTTL.extend_lock_ttl(
       redis_client,
@@ -1128,7 +1245,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
 
@@ -1150,12 +1272,17 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
   #   Example: { ok: true, result { rel_key_cnt: 100, rel_time: 0.01 } }
   #
   # @api public
   # @since 1.0.0
-  # @version 1.21.0
+  # @version 2.2.0
   def clear_locks(
     batch_size: config['lock_release_batch_size'],
     logger: config['logger'],
@@ -1168,7 +1295,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseAllLocks.release_all_locks(
       redis_client,
@@ -1184,7 +1316,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_locks, :clear_locks
@@ -1218,6 +1355,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
@@ -1244,7 +1386,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.14.0
-  # @version 1.21.0
+  # @version 2.2.0
   def clear_locks_of(
     host_id:,
     acquirer_id:,
@@ -1260,7 +1402,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseLocksOf.release_locks_of(
       host_id,
@@ -1279,7 +1426,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_locks_of, :clear_locks_of
@@ -1300,6 +1452,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
@@ -1307,7 +1464,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 1.14.0
-  # @version 1.21.0
+  # @version 2.2.0
   def clear_current_locks(
     lock_scan_size: config['clear_locks_of__lock_scan_size'],
     queue_scan_size: config['clear_locks_of__queue_scan_size'],
@@ -1321,7 +1478,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     clear_locks_of(
       host_id: current_host_id,
@@ -1338,7 +1500,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled:,
       instr_sampling_percent:,
       instr_sampler:,
-      instr_sample_this:
+      instr_sample_this:,
+      tracer:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:
     )
   end
   alias_method :release_current_locks, :clear_current_locks
@@ -1370,6 +1537,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
@@ -1382,6 +1554,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 2.1.0
+  # @version 2.2.0
   def clear_locks_of_acquirer(
     acquirer_id,
     lock_scan_size: config['clear_locks_of__lock_scan_size'],
@@ -1396,7 +1569,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseLocksOfAcquirer.release_locks_of_acquirer(
       acquirer_id,
@@ -1414,7 +1592,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_locks_of_acquirer, :clear_locks_of_acquirer
@@ -1448,6 +1631,11 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Numeric>>]
   #   Example: { ok: true, result: { rel_key_cnt: 100, tch_queue_cnt: 2, rel_time: 0.01 } }
   #
@@ -1461,6 +1649,7 @@ class RedisQueuedLocks::Client
   #
   # @api public
   # @since 2.1.0
+  # @version 2.2.0
   def clear_locks_of_host(
     host_id,
     lock_scan_size: config['clear_locks_of__lock_scan_size'],
@@ -1475,7 +1664,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReleaseLocksOfHost.release_locks_of_host(
       host_id,
@@ -1493,7 +1687,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
   alias_method :release_locks_of_host, :clear_locks_of_host
@@ -1618,12 +1817,17 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Set<String>>>]
   #   Format: { ok: true, result: { processed_queues: Set<String> } }
   #
   # @api public
   # @since 1.0.0
-  # @version 1.22.0
+  # @version 2.2.0
   def clear_dead_requests(
     dead_ttl: config['dead_request_ttl'],
     scan_size: config['lock_release_batch_size'],
@@ -1638,7 +1842,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ClearDeadRequests.clear_dead_requests(
       redis_client,
@@ -1656,7 +1865,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
 
@@ -1691,12 +1905,17 @@ class RedisQueuedLocks::Client
   # @option instr_sampling_percent [Integer]
   # @option instr_sampler [#sampling_happened?,Module<RedisQueuedLocks::Instrument::Sampler>]
   # @option instr_sample_this [Boolean]
+  # @option tracer [#start_span,#add_event,#finish_span]
+  # @option trace_sampling_enabled [Boolean]
+  # @option trace_sampling_percent [Integer]
+  # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+  # @option trace_sample_this [Boolean]
   # @return [Hash<Symbol,Boolean|Hash<Symbol,Integer>>]
   #   Format: { ok: true, result: { idx_key_cnt: Integer } } (the number of indexed keys)
   #
   # @api public
   # @since 1.20.0
-  # @version 1.21.0
+  # @version 2.2.0
   def reindex_locks(
     scan_size: config['lock_release_batch_size'],
     queue_ttl: config['default_queue_ttl'],
@@ -1711,7 +1930,12 @@ class RedisQueuedLocks::Client
     instr_sampling_enabled: config['instr_sampling_enabled'],
     instr_sampling_percent: config['instr_sampling_percent'],
     instr_sampler: config['instr_sampler'],
-    instr_sample_this: false
+    instr_sample_this: false,
+    tracer: config['tracer'],
+    trace_sampling_enabled: config['trace_sampling_enabled'],
+    trace_sampling_percent: config['trace_sampling_percent'],
+    trace_sampler: config['trace_sampler'],
+    trace_sample_this: false
   )
     RedisQueuedLocks::Acquirer::ReindexLocks.reindex_locks(
       redis_client,
@@ -1728,7 +1952,12 @@ class RedisQueuedLocks::Client
       instr_sampling_enabled,
       instr_sampling_percent,
       instr_sampler,
-      instr_sample_this
+      instr_sample_this,
+      tracer,
+      trace_sampling_enabled,
+      trace_sampling_percent,
+      trace_sampler,
+      trace_sample_this
     )
   end
 end
