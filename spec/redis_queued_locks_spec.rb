@@ -5378,11 +5378,23 @@ RSpec.shared_examples 'redis_queued_locks' do
       )
       expect(tracer.span('redis_queued_locks.lock.release', 0)).to include(
         attributes: include(release_strategy: :decrease),
-        finish_attributes: { decreased_ttl: be_a(Numeric) }
+        finish_attributes: { decreased_ttl: be_between(1, 5_000) }
       )
       expect(tracer.span('redis_queued_locks.lock.release', 1)[:attributes]).to include(
         release_strategy: :expire
       )
+
+      # NOTE: the block works longer than the ttl of the extension: nothing is decreased
+      client.lock('trace.reentrant', ttl: 10_000) do
+        tracer.spans.clear
+        client.lock('trace.reentrant', ttl: 50, conflict_strategy: :extendable_work_through) do
+          sleep(0.1) # NOTE: longer than the ttl
+        end
+        expect(tracer.span('redis_queued_locks.lock.release')).to include(
+          attributes: include(release_strategy: :decrease),
+          finish_attributes: { decreased_ttl: nil }
+        )
+      end
       expect(tracer.lifo_violations).to eq(0)
       client.clear_locks
     end
@@ -5715,6 +5727,16 @@ RSpec.shared_examples 'redis_queued_locks' do
         ) { nil }
         expect(tracer.span('redis_queued_locks.lock_series.release')[:finish_attributes]).to match(
           { decreased_ttl: be_between(1, 5_000) }
+        )
+
+        # NOTE: the block works longer than the ttl of the extension: nothing is decreased
+        tracer.spans.clear
+        client.lock_series(
+          'trace.series.a', 'trace.series.b',
+          ttl: 50, conflict_strategy: :extendable_work_through
+        ) { sleep(0.1) } # NOTE: longer than the ttl
+        expect(tracer.span('redis_queued_locks.lock_series.release')[:finish_attributes]).to eq(
+          { decreased_ttl: nil }
         )
       end
 

@@ -831,9 +831,11 @@ module RedisQueuedLocks::Acquirer::LockSeries
             release_error = error
             raise
           ensure
-            # NOTE: (tracing) the ttl is decreased for the extended reentrant locks only
+            # NOTE: (tracing) the ttl is decreased for the extended reentrant locks only, a
+            #   non-positive value: the ttl is spent by the block (nothing is decreased)
             if release_span
               ttl_is_decreased =
+                decreased_ttl > 0 &&
                 acq_process[:lock_processes].include?(:extendable_conflict_work_through)
               TraceVisitor.finish_lock_series_release(
                 tracer, release_span, ttl_is_decreased ? decreased_ttl : nil, release_error

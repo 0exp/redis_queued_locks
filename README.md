@@ -4227,7 +4227,7 @@ follow `trace_lock_names` (the keys, their digests or nothing); the root span of
     `max_hold_time_during_auto_extend`), `lock_hold_limit_extended` (`lock_key`, `rw_mode`, `hold_time`, `rem_hold_time`, `ext_ttl`, `rem_ttl`);
 - `redis_queued_locks.lock.release` - (a block is passed) the lock release after the block (a child of `redis_queued_locks.lock`);
   - attributes: `lock_key`, `rw_mode` (held), `release_strategy` (`:expire`, or `:decrease` for the extended reentrant lock), `owner_checked`;
-  - final attributes: `decreased_ttl` (`:decrease`);
+  - final attributes: `decreased_ttl` (`:decrease`, no attribute when the block works longer than the ttl: nothing is decreased);
 
 **`#lock_series` / `#lock_series!`**: `redis_queued_locks.lock_series` with the same children (`redis_queued_locks.lock_series.acquire`,
 `.try`, `.dequeue`, `.hold`, `.release`) and attributes, with the differences:
@@ -4236,7 +4236,7 @@ follow `trace_lock_names` (the keys, their digests or nothing); the root span of
 - `lock_series_intermediate_lock_obtained` (`lock_key`, `lock_keys`) and `dead_score_reached__reset_series_position` (`lock_keys`, `priority`)
   events of the acquirement span; `lock_obstacle` names the lock that blocks the attempt (`lock_key`);
 - `unconfirmed_locks` attribute of the dequeue span; `decreased_ttl` of the release span is the decrease of the extended reentrant locks
-  (no attribute without them);
+  (no attribute without them or when the block works longer than the ttl);
 
 **Lock mutation operations**: one span per operation, the name of the span is the name of its instrumentation event, no events:
 

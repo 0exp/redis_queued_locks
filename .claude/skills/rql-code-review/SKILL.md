@@ -74,8 +74,8 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
 
 - Read every changed method in full, its callers (found by `code-navigation.md`: `findReferences` first, then
   grep), its RBS signature and every copy of duplicated logic. Copies that must change together:
-  - write lock info formatting `LockInfo.lock_info` ↔ `Locks.extract_locks_info`; reader formatting
-    `LockInfo.read_lock_info` ↔ `Locks.read_lock_info`; request formatting `QueueInfo.queue_info` ↔
+  - write lock info formatting `LockInfo.fully_lock_info` ↔ `Locks.extract_locks_info`; reader formatting
+    `LockInfo.read_lock_info` ↔ `Locks.read_lock_info`; request formatting `QueueInfo.fully_queue_info` ↔
     `Queues.extract_queues_info`;
   - `each_lock_name_batch` in `Locks`, `Queues`, `Keys`, `ReleaseAllLocks`, `ReleaseLocksOf`,
     `ReleaseLocksOfAcquirer`, `ReleaseLocksOfHost`,
@@ -93,7 +93,7 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
     band)`): `TryToLock#dead_request_priority` / `pipeline_dead_requests_removal` and `ClearDeadRequests.drop_dead_requests` /
     `drop_dead_requests_by_priority`;
   - the `'priority'` (`Resource.lock_request_priority`) and `'hst_id'` (`Resource.host_identifier_from_acquirer`) fields
-    of a request in `QueueInfo.queue_info` and `Queues.extract_queues_info`;
+    of a request in `QueueInfo.fully_queue_info` and `Queues.extract_queues_info`;
   - lock-family options in `Client#lock`, `#lock!`, `#lock_series`, `#lock_series!` and the keyword lists of
     `AcquireLock.acquire_lock` and `LockSeries.lock_series`.
 - Next version for `@since`/`@version`: the version the unreleased work already uses (`git diff <base> -- lib |

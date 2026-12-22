@@ -76,8 +76,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::TraceVisitor
     # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
     # @param decreased_ttl [Numeric,NilClass]
-    #   The decreased ttl (`:decrease`, in milliseconds): the ttl is not changed when it is not
-    #   positive (the ttl is spent by the block of code).
+    #   The decrease of the ttl (`:decrease`, in milliseconds), `nil`: the ttl is not decreased (it
+    #   is spent by the block of code).
     # @param error [Exception,NilClass]
     # @return [void]
     #

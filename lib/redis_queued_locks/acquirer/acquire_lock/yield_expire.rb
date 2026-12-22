@@ -225,7 +225,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
       )
       # @type var release_error: ::Exception?
       release_error = nil
-      decreased_ttl = nil
+      # NOTE: (tracing) `nil`: the ttl is not decreased (`:expire` or the ttl is spent by the block)
+      # @type var traced_decreased_ttl: Integer?
+      traced_decreased_ttl = nil
 
       begin
         if should_expire # TODO: comment all cases/examples when should_expire is true
@@ -253,6 +255,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
           decreased_ttl = ttl - spent_time - RedisQueuedLocks::Resource::REDIS_TIMESHIFT_ERROR
 
           if decreased_ttl > 0
+            traced_decreased_ttl = decreased_ttl
             LogVisitor.decrease_lock(
               logger, log_sampled, lock_key,
               decreased_ttl, queue_ttl, acquirer_id, host_id, access_strategy, rw_mode
@@ -277,7 +280,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire
         release_error = error
         raise
       ensure
-        TraceVisitor.finish_lock_release(tracer, release_span, decreased_ttl, release_error)
+        TraceVisitor.finish_lock_release(tracer, release_span, traced_decreased_ttl, release_error)
       end
     end
   end
