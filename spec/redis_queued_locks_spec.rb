@@ -5266,6 +5266,24 @@ RSpec.shared_examples 'redis_queued_locks' do
         end
       end
     end
+    # NOTE: the keeper thread works in the background: its ticks are awaited by polling (a loaded
+    #   machine delays them), never by a fixed sleep
+    let(:wait_until) do
+      lambda do |&condition|
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+        until condition.call
+          if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+            raise 'the awaited condition is not reached'
+          end
+
+          sleep(0.01) # NOTE: polling with a bounded timeout
+        end
+      end
+    end
+    # NOTE: the lease of the only block of code that the keeper of the client keeps now
+    let(:kept_lease) do
+      -> (client) { client.lock_keeper.instance_variable_get(:@leases).each_key.first }
+    end
 
     specify 'lock spans: the acquirement, the hold (the parent of the block spans), the release' do
       tracer = test_tracer_class.new
@@ -5596,8 +5614,11 @@ RSpec.shared_examples 'redis_queued_locks' do
       tracer = test_tracer_class.new
       client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
 
-      # NOTE: the block is longer than the lock ttl: the lock is extended by the keeper thread
-      client.lock('trace.auto', ttl: 300, auto_extend: true) { sleep(0.7) }
+      # NOTE: the block waits for an extension of the keeper thread (the long ttl survives a
+      #   delayed tick)
+      client.lock('trace.auto', ttl: 1_000, auto_extend: true) do
+        wait_until.call { kept_lease.call(client).auto_extensions >= 1 }
+      end
       expect(tracer.span('redis_queued_locks.lock.hold')).to include(
         attributes: include(
           auto_extend: true,
@@ -5613,17 +5634,19 @@ RSpec.shared_examples 'redis_queued_locks' do
         owner_checked: true
       )
 
-      # NOTE: the hold limit stops the extensions (reported by the keeper thread)
+      # NOTE: the hold limit stops the extensions (reported by the keeper thread: the block waits
+      #   for the report)
       tracer.spans.clear
       client.lock(
-        'trace.auto', ttl: 300, auto_extend: true, max_hold_time_during_auto_extend: 400
-      ) { sleep(0.9) }
+        'trace.auto', ttl: 1_000, auto_extend: true, max_hold_time_during_auto_extend: 1_200
+      ) { wait_until.call { tracer.span('redis_queued_locks.lock.hold')[:events].any? } }
       expect(tracer.span('redis_queued_locks.lock.hold')).to include(
         finish_attributes: include(hold_limit_reached: true),
         events: [{
           name: 'lock_hold_limit_reached',
           attributes: {
-            lock_key: 'rql:lock:trace.auto', rw_mode: :write, max_hold_time_during_auto_extend: 400
+            lock_key: 'rql:lock:trace.auto', rw_mode: :write,
+            max_hold_time_during_auto_extend: 1_200
           }
         }]
       )
@@ -6046,9 +6069,16 @@ RSpec.shared_examples 'redis_queued_locks' do
       tick_spans = lambda do
         tracer.spans.select { |span| span[:name] == 'redis_queued_locks.lock_keeper.tick' }
       end
+      # NOTE: the block waits for a finished tick; a tick that is still running when the block
+      #   ends is awaited too (`LockKeeper#forget` does not wait for it)
+      await_tick = -> { wait_until.call { tick_spans.call.any? { |span| span[:finished] } } }
+      await_running_ticks = lambda do
+        wait_until.call { tick_spans.call.all? { |span| span[:finished] } }
+      end
 
-      # NOTE: the block is longer than the lock ttl: the lock is extended by the keeper ticks
-      client.lock('trace.tick', ttl: 300, auto_extend: true) { sleep(0.5) }
+      # NOTE: the lock is extended by the keeper ticks
+      client.lock('trace.tick', ttl: 1_000, auto_extend: true) { await_tick.call }
+      await_running_ticks.call
       hold_span = tracer.span('redis_queued_locks.lock.hold')
       expect(tick_spans.call).not_to be_empty
       expect(tick_spans.call).to all(include(
@@ -6063,9 +6093,10 @@ RSpec.shared_examples 'redis_queued_locks' do
 
       # NOTE: a lock series is one lease with all its locks
       tracer.spans.clear
-      client.lock_series('trace.tick.a', 'trace.tick.b', ttl: 300, auto_extend: true) do
-        sleep(0.25)
+      client.lock_series('trace.tick.a', 'trace.tick.b', ttl: 1_000, auto_extend: true) do
+        await_tick.call
       end
+      await_running_ticks.call
       expect(tick_spans.call.first).to include(
         attributes: { leases: 1, locks: 2 },
         finish_attributes: { extended_locks: 2, lost_locks: 0 }
@@ -6076,7 +6107,8 @@ RSpec.shared_examples 'redis_queued_locks' do
       allow(client.lock_keeper).to receive(:pipeline_lease_extension).and_raise(
         RedisClient::ConnectionError, 'broken extension'
       )
-      client.lock('trace.tick', ttl: 300, auto_extend: true) { sleep(0.2) }
+      client.lock('trace.tick', ttl: 1_000, auto_extend: true) { await_tick.call }
+      await_running_ticks.call
       expect(tick_spans.call.first).to include(
         finish_attributes: { error: 'RedisClient::ConnectionError' }, error: nil, finished: true
       )
@@ -6396,7 +6428,14 @@ RSpec.shared_examples 'redis_queued_locks' do
 
         # NOTE: the tick span: a root span (a new trace) linked to the hold span
         otel_exporter.reset
-        client.lock('otel.tick', ttl: 300, auto_extend: true) { sleep(0.25) }
+        client.lock('otel.tick', ttl: 1_000, auto_extend: true) do
+          # NOTE: the block waits for a finished (exported) tick span (polling: a delayed tick)
+          wait_until.call do
+            otel_exporter.finished_spans.any? do |span|
+              span.name == 'redis_queued_locks.lock_keeper.tick'
+            end
+          end
+        end
         finished_spans = otel_exporter.finished_spans
         hold_span = finished_spans.find { |span| span.name == 'redis_queued_locks.lock.hold' }
         tick_span =
