@@ -3,6 +3,8 @@ use RedisClient as RC
 module RedisQueuedLocks
   module Acquirer
     module Keys
+      extend RedisQueuedLocks::Utilities
+
       type keyList = Set[String]
 
       KEY_STATE_REPLIES: Integer
@@ -10,7 +12,20 @@ module RedisQueuedLocks
       def self.keys: (
         RC::client redis_client,
         scan_size: Integer,
-        lock_index_enabled: bool
+        lock_index_enabled: bool,
+        tracer: RedisQueuedLocks::tracerObj,
+        trace_info_queries: bool,
+        trace_sampling_enabled: bool,
+        trace_sampling_percent: Integer,
+        trace_sampler: RedisQueuedLocks::Tracing::samplerObj,
+        trace_sample_this: bool,
+        trace_attributes: Hash[String, untyped]?
+      ) -> keyList
+
+      private def self.fully_keys: (
+        RC::client redis_client,
+        Integer scan_size,
+        bool lock_index_enabled
       ) -> keyList
 
       private def self.collect_lock_keys: (RC::client redis_client, Array[String] lock_names, keyList keyset) -> void

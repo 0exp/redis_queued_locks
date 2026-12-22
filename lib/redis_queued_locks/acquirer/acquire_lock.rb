@@ -2,7 +2,7 @@
 
 # @api private
 # @since 1.0.0
-# @version 1.24.0
+# @version 2.2.0
 # rubocop:disable Metrics/ModuleLength
 # rubocop:disable Metrics/MethodLength
 # rubocop:disable Metrics/ClassLength
@@ -10,6 +10,7 @@
 module RedisQueuedLocks::Acquirer::AcquireLock
   require_relative 'acquire_lock/log_visitor'
   require_relative 'acquire_lock/instr_visitor'
+  require_relative 'acquire_lock/trace_visitor'
   require_relative 'acquire_lock/delay_execution'
   require_relative 'acquire_lock/with_acq_timeout'
   require_relative 'acquire_lock/yield_expire'
@@ -194,6 +195,32 @@ module RedisQueuedLocks::Acquirer::AcquireLock
     #   - marks the method that everything should be instrumneted
     #     despite the enabled instrumentation sampling;
     #   - makes sense when instrumentation sampling is enabled;
+    # @option tracer [#start_span,#start_root_span,#add_event,#finish_span]
+    #   - the tracer of the lock acquirement spans (see `RedisQueuedLocks::Tracing`);
+    #   - pre-configured in `config['tracer']`;
+    # @option trace_lock_try [Boolean]
+    #   - the span of each lock attempt (`redis_queued_locks.lock.try`) with its obstacle event;
+    #   - pre-configured in `config['trace_lock_try']`;
+    # @option trace_sampling_enabled [Boolean]
+    #   - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+    #   - pre-configured in `config['trace_sampling_enabled']`;
+    # @option trace_sampling_percent [Integer]
+    #   - the percent of cases that should be traced;
+    #   - pre-configured in `config['trace_sampling_percent']`;
+    # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+    #   - the sampler that decides should be RQL case traced or not;
+    #   - pre-configured in `config['trace_sampler']`;
+    # @option trace_sample_this [Boolean]
+    #   - marks the method that everything should be traced despite the enabled trace sampling;
+    # @option trace_lock_names [Symbol]
+    #   - the lock key in the span attributes: `:plain`, `:digest` or `:hidden`
+    #     (see `RedisQueuedLocks::Tracing.lock_key_attribute`);
+    #   - pre-configured in `config['trace_lock_names']`;
+    # @option trace_lock_key_digest_length [Integer]
+    #   - the length of the lock key digest (`trace_lock_names: :digest`);
+    #   - client-wide: `config['trace_lock_key_digest_length']` (one key gives one digest);
+    # @option trace_attributes [Hash<String,Any>,NilClass]
+    #   - custom attributes of the `redis_queued_locks.lock` span (String keys);
     # @yield A block of code that should be executed after the successfully acquired lock.
     # @yieldparam lease [RedisQueuedLocks::LockKeeper::LockLease]
     #   The lease of an auto extended block of code (a block with arguments): see `Client#lock`.
@@ -204,7 +231,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
     #
     # @api private
     # @since 1.0.0
-    # @version 2.1.0
+    # @version 2.2.0
     def acquire_lock(
       redis,
       lock_name,
@@ -247,6 +274,15 @@ module RedisQueuedLocks::Acquirer::AcquireLock
       instr_sampling_percent:,
       instr_sampler:,
       instr_sample_this:,
+      tracer:,
+      trace_lock_try:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
+      trace_lock_names:,
+      trace_lock_key_digest_length:,
+      trace_attributes:,
       &block
     )
       # Step 0: Prevent argument type incompatabilities
@@ -377,6 +413,11 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         )
       end
 
+      # Step 0.1: (tracing) prevent :trace_lock_names and :trace_attributes incompatibilities (the
+      #   custom attributes have String keys: they never overwrite the attributes of RQL);
+      RedisQueuedLocks::Tracing.validate_lock_names!(trace_lock_names)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
+
       # Step 0.2: prevent :meta incompatabiltiies (structure)
       #   - Symbol keys are written to the lock data as Strings (`Symbol#name`, as redis-client
       #     does it) and would overwrite the reserved lock data fields too;
@@ -447,9 +488,24 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         instr_sampling_percent,
         instr_sampler
       )
+      trace_sampled = RedisQueuedLocks::Tracing.should_trace?(
+        tracer,
+        trace_sampling_enabled,
+        trace_sample_this,
+        trace_sampling_percent,
+        trace_sampler
+      )
+      # NOTE: (tracing) the lock key of the span attributes (`trace_lock_names`): computed once
+      trace_lock_key =
+        if trace_sampled
+          RedisQueuedLocks::Tracing.lock_key_attribute(
+            lock_key, trace_lock_names, trace_lock_key_digest_length
+          )
+        end
 
       # Step X: intermediate result observer
-      # @type var acq_process: Hash[Symbol,untyped]
+      # NOTE: (steep) an inline assertion: Steep ignores the `@type var` annotations of a method
+      #   body with the method-level `ensure` (the spans of the tracing are finished there);
       acq_process = {
         lock_info: {},
         should_try: true,
@@ -462,7 +518,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         acq_time: nil, # NOTE: in milliseconds
         hold_time: nil, # NOTE: in milliseconds
         rel_time: nil # NOTE: in milliseconds
-      }
+      } #: Hash[Symbol,untyped]
 
       # NOTE: the cleanup of a failed acquirement (the timeout of `with_acq_timeout` and the
       #   failures of Step 2.2):
@@ -472,31 +528,59 @@ module RedisQueuedLocks::Acquirer::AcquireLock
       #     lock is released (owner-checked: it belongs to another acquirer when the transaction is
       #     aborted);
       #   - the lock request is dropped from the queue (`false`);
+      # NOTE: (tracing) the span of the acquirement (Step 2): its events are reported by the cleanup
+      #   of a failed acquirement too;
+      # @type var acq_span: untyped
+      acq_span = nil
       acq_dequeue = proc do
         next true if acq_process[:acquired]
 
-        if acq_process[:lock_obtaining_sent]
-          release_unconfirmed_lock(
-            redis, logger, lock_key, rw_mode, lock_readers_key, read_lock_key, queue_ttl,
-            acquirer_id, host_id, access_strategy, log_sampled
-          )
+        # NOTE: (tracing) the failures of Step 2.2 stop the cycle before the cleanup: the cycle is
+        #   still running when the acquirement timeout comes;
+        if acq_process[:should_try]
+          TraceVisitor.lock_acquirement_timeout(tracer, acq_span, trace_lock_key, timeout)
         end
-        dequeue_from_lock_queue(
-          redis,
-          logger,
-          lock_key,
-          rw_mode,
-          lock_key_queue,
-          read_lock_key_queue,
-          queue_ttl,
-          acquirer_id,
-          host_id,
-          access_strategy,
-          log_sampled,
-          instr_sampled
+        dequeue_span = TraceVisitor.start_lock_dequeue(
+          tracer, acq_span, trace_lock_key, rw_mode, acq_process[:lock_obtaining_sent]
         )
+        # @type var dequeue_error: ::Exception?
+        dequeue_error = nil
+        begin
+          if acq_process[:lock_obtaining_sent]
+            release_unconfirmed_lock(
+              redis, logger, lock_key, rw_mode, lock_readers_key, read_lock_key, queue_ttl,
+              acquirer_id, host_id, access_strategy, log_sampled
+            )
+          end
+          dequeue_from_lock_queue(
+            redis,
+            logger,
+            lock_key,
+            rw_mode,
+            lock_key_queue,
+            read_lock_key_queue,
+            queue_ttl,
+            acquirer_id,
+            host_id,
+            access_strategy,
+            log_sampled,
+            instr_sampled
+          )
+        rescue ::StandardError, ::Timeout::ExitException => error
+          dequeue_error = error
+          raise
+        ensure
+          TraceVisitor.finish_lock_dequeue(tracer, dequeue_span, dequeue_error)
+        end
         false
       end
+
+      # NOTE: (tracing) the span of the `lock` invocation: finished by the method-level `ensure`
+      lock_span = TraceVisitor.start_lock(
+        tracer, trace_sampled, trace_lock_key, rw_mode, priority, ttl, queue_ttl, timeout,
+        retry_count, fail_fast, access_strategy, conflict_strategy, timed, auto_extend, acquirer_id,
+        host_id, lock_index_enabled, trace_attributes
+      )
 
       LogVisitor.start_lock_obtaining(
         logger, log_sampled, lock_key,
@@ -510,6 +594,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock
       # NOTE: the acquirement start time is defined out of the timeout block: the failed
       #   acquirement reports the acquirement time too (Steps 3.b and 3.c);
       acq_start_time = clock_gettime
+      # NOTE: (tracing) the span of the acquirement: finished right after the acquirement (below) or
+      #   by the method-level `ensure` (an error of the acquirement);
+      acq_span =
+        TraceVisitor.start_lock_acquirement(tracer, lock_span, trace_lock_key, rw_mode, priority)
       with_acq_timeout(
         redis,
         timeout,
@@ -537,41 +625,66 @@ module RedisQueuedLocks::Acquirer::AcquireLock
               logger, log_sampled, lock_key,
               queue_ttl, acquirer_id, host_id, access_strategy, rw_mode, priority
             )
+            TraceVisitor.dead_score_reached__reset_acquirer_position(
+              tracer, acq_span, trace_lock_key, priority
+            )
           end
 
           acq_process[:try_start_time] = clock_gettime
 
-          # NOTE: (steep ignorance) pattern matching is not supported in steep
-          # steep:ignore:start
-          try_to_lock(
-            redis,
-            logger,
-            log_lock_try,
-            lock_key,
-            rw_mode,
-            lock_key_queue,
-            read_lock_key_queue,
-            lock_readers_key,
-            read_lock_key,
-            lock_name,
-            acquirer_id,
-            host_id,
-            acquirer_position,
-            priority,
-            lock_ttl,
-            queue_ttl,
-            lock_index_enabled,
-            lock_index_grace_period,
-            fail_fast,
-            conflict_strategy,
-            access_strategy,
-            meta,
-            acq_process[:tries] > 0, # NOTE: retry attempt (see "pre-check" in `try_to_lock`)
-            acq_process,
-            log_sampled,
-            instr_sampled
-          ) => { ok:, result: }
-          # steep:ignore:end
+          # NOTE: (tracing) the span of the attempt (`trace_lock_try`): an attempt interrupted by
+          #   the acquirement timeout is not an error of the attempt (see `finish_lock_try`)
+          try_span = TraceVisitor.start_lock_try(
+            tracer, acq_span, trace_lock_try, trace_lock_key,
+            acq_process[:tries], acq_process[:reentrant_retries]
+          )
+          # @type var try_result: untyped
+          try_result = nil
+          # @type var try_error: ::Exception?
+          try_error = nil
+          begin
+            # NOTE: (steep ignorance) pattern matching is not supported in steep
+            # steep:ignore:start
+            try_to_lock(
+              redis,
+              logger,
+              log_lock_try,
+              lock_key,
+              rw_mode,
+              lock_key_queue,
+              read_lock_key_queue,
+              lock_readers_key,
+              read_lock_key,
+              lock_name,
+              acquirer_id,
+              host_id,
+              acquirer_position,
+              priority,
+              lock_ttl,
+              queue_ttl,
+              lock_index_enabled,
+              lock_index_grace_period,
+              fail_fast,
+              conflict_strategy,
+              access_strategy,
+              meta,
+              acq_process[:tries] > 0, # NOTE: retry attempt (see "pre-check" in `try_to_lock`)
+              acq_process,
+              log_sampled,
+              instr_sampled,
+              tracer,
+              try_span || acq_span, # NOTE: (tracing) the span of the attempt events
+              trace_lock_try,
+              trace_lock_key
+            ) => { ok:, result: }
+            # steep:ignore:end
+            try_result = result
+          rescue ::StandardError, ::Timeout::ExitException => error
+            try_error = error
+            raise
+          ensure
+            TraceVisitor.finish_lock_try(tracer, try_span, try_result, try_error)
+          end
 
           # @type var ok: bool
           # @type var result: Symbol|Hash[Symbol,untyped]
@@ -655,8 +768,16 @@ module RedisQueuedLocks::Acquirer::AcquireLock
             if result == :reentrant_lock_is_changed_during_extension &&
                acq_process[:reentrant_retries] < TryToLock::MAX_REENTRANT_EXTENSION_RETRIES
               acq_process[:reentrant_retries] += 1
+              TraceVisitor.reentrant_lock_is_changed(
+                tracer, acq_span, trace_lock_key, acq_process[:reentrant_retries]
+              )
               next
             end
+
+            TraceVisitor.lock_try_failed(
+              tracer, acq_span, trace_lock_key, acq_process[:tries],
+              acq_process[:reentrant_retries], result
+            )
 
             # Step 2.2: failed to acquire. anylize each case and act in accordance
             case acq_process[:result]
@@ -738,6 +859,16 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         end
       end
 
+      # NOTE: (tracing) the acquirement is completed (the lock is obtained or the acquirement has
+      #   failed): the span of the acquirement is finished before the hold span is started;
+      if acq_span
+        TraceVisitor.finish_lock_acquirement(
+          tracer, acq_span, acq_process[:acquired], acq_process[:result],
+          acq_process[:should_try], acq_process[:tries], nil
+        )
+        acq_span = nil
+      end
+
       # Step 3: analyze acquirement result
       if acq_process[:acquired]
         # Step 3.a: acquired successfully => run logic or return the result of acquirement
@@ -792,6 +923,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock
               acq_process[:try_start_time],
               instrumenter,
               instrument,
+              tracer,
+              lock_span,
+              trace_lock_key,
               &block
             )
           ensure
@@ -852,6 +986,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         end
         # Step 3.b: lock is not acquired (acquirer is dequeued by timeout callback)
         acq_time = ((clock_gettime - acq_start_time) / 1_000.0).ceil(2)
+        acq_process[:acq_time] = acq_time
         LogVisitor.lock_obtaining_failed(
           logger, log_sampled, lock_key, queue_ttl, acquirer_id, host_id,
           acq_time, access_strategy, rw_mode, priority, acq_process[:result]
@@ -877,6 +1012,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
           acq_process[:result] = :timeout_reached
         end
         acq_time = ((clock_gettime - acq_start_time) / 1_000.0).ceil(2)
+        acq_process[:acq_time] = acq_time
         LogVisitor.lock_obtaining_failed(
           logger, log_sampled, lock_key, queue_ttl, acquirer_id, host_id,
           acq_time, access_strategy, rw_mode, priority, acq_process[:result]
@@ -887,7 +1023,31 @@ module RedisQueuedLocks::Acquirer::AcquireLock
         )
       end
       # steep:ignore:end
+      trace_error = error
       raise
+    rescue ::StandardError, ::Timeout::ExitException => error
+      # NOTE: (tracing) the error that leaves the `lock` invocation (the acquirement or the block
+      #   of code): the spans that are still open are finished with it (see `ensure`);
+      trace_error = error
+      raise
+    ensure
+      # NOTE: (tracing) the spans are finished in the reverse order of their start (the span of
+      #   the acquirement is open only when the acquirement is broken by an error); the locals are
+      #   assigned when the span of the `lock` invocation is started (after Step 1);
+      # steep:ignore:start
+      if lock_span
+        if acq_span
+          TraceVisitor.finish_lock_acquirement(
+            tracer, acq_span, acq_process[:acquired], acq_process[:result],
+            acq_process[:should_try], acq_process[:tries], trace_error
+          )
+        end
+        TraceVisitor.finish_lock(
+          tracer, lock_span, acq_process[:acquired], acq_process[:result], acq_process[:tries],
+          acq_process[:acq_time], acq_process[:hold_time], trace_error
+        )
+      end
+      # steep:ignore:end
     end
   end
 end

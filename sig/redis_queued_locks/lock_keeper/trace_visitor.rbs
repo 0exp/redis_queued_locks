@@ -1,0 +1,58 @@
+use RedisQueuedLocks as RQL
+
+module RedisQueuedLocks
+  class LockKeeper
+    module TraceVisitor
+      def self.start_lock_keeper_tick: (
+        RQL::tracerObj tracer,
+        Array[untyped] linked_spans,
+        Integer leases,
+        Integer locks
+      ) -> untyped?
+
+      def self.finish_lock_keeper_tick: (
+        RQL::tracerObj tracer,
+        untyped? span,
+        Integer extended_locks,
+        Integer lost_locks,
+        ::StandardError? error
+      ) -> void
+
+      def self.lock_auto_extension_failed: (
+        RQL::tracerObj tracer,
+        untyped? span,
+        String? lock_key,
+        RQL::readWriteMode rw_mode,
+        Integer ext_ttl,
+        String error
+      ) -> void
+
+      def self.auto_extended_lock_lost: (
+        RQL::tracerObj tracer,
+        untyped? span,
+        String? lock_key,
+        RQL::readWriteMode rw_mode,
+        Integer hold_time
+      ) -> void
+
+      def self.lock_hold_limit_reached: (
+        RQL::tracerObj tracer,
+        untyped? span,
+        String? lock_key,
+        RQL::readWriteMode rw_mode,
+        Integer? max_hold_time_during_auto_extend
+      ) -> void
+
+      def self.lock_hold_limit_extended: (
+        RQL::tracerObj tracer,
+        untyped? span,
+        String? lock_key,
+        RQL::readWriteMode rw_mode,
+        Integer hold_time,
+        Integer? rem_hold_time,
+        Integer ext_ttl,
+        Integer rem_ttl
+      ) -> void
+    end
+  end
+end

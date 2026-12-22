@@ -40,6 +40,7 @@ class RedisQueuedLocks::Config
   setting('lock_keeper.schedule_slot', 10) # NOTE: in milliseconds
   setting('lock_keeper.fiber_interruption_timeout', 1_000) # NOTE: in milliseconds
   setting('lock_keeper.fiber_interruption_wait_step', 0.001) # NOTE: in seconds
+  setting('lock_keeper.trace_ticks', false)
   setting('default_conflict_strategy', :wait_for_lock)
   setting('default_access_strategy', :queued)
   setting('lock_priorities', { lowest: -100, low: -50, normal: 0, high: 50, highest: 100 }.freeze)
@@ -50,6 +51,14 @@ class RedisQueuedLocks::Config
   setting('instr_sampling_enabled', false)
   setting('instr_sampling_percent', 15)
   setting('instr_sampler', RedisQueuedLocks::Instrument::Sampler)
+  setting('tracer', RedisQueuedLocks::Tracing::VoidTracer)
+  setting('trace_lock_try', false)
+  setting('trace_info_queries', false)
+  setting('trace_sampling_enabled', false)
+  setting('trace_sampling_percent', 15)
+  setting('trace_sampler', RedisQueuedLocks::Tracing::Sampler)
+  setting('trace_lock_names', :plain) # NOTE: :plain, :digest or :hidden
+  setting('trace_lock_key_digest_length', 16) # NOTE: hex characters of the SHA-256 digest (1..64)
   setting('swarm.auto_swarm', false)
   setting('swarm.supervisor.liveness_probing_period', 2) # NOTE: in seconds
   setting('swarm.probe_hosts.enabled_for_swarm', true)
@@ -121,12 +130,21 @@ class RedisQueuedLocks::Config
   validate('lock_keeper.fiber_interruption_wait_step') do |val|
     (val.is_a?(Float) || val.is_a?(Integer)) && val > 0
   end
+  validate('lock_keeper.trace_ticks') { |val| val == true || val == false }
   validate('log_sampler') { |val| RedisQueuedLocks::Logging.valid_sampler?(val) }
   validate('log_sampling_enabled') { |val| val == true || val == false }
   validate('log_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
   validate('instr_sampling_enabled') { |val| val == true || val == false }
   validate('instr_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
   validate('instr_sampler') { |val| RedisQueuedLocks::Instrument.valid_sampler?(val) }
+  validate('tracer') { |val| RedisQueuedLocks::Tracing.valid_interface?(val) }
+  validate('trace_lock_try') { |val| val == true || val == false }
+  validate('trace_info_queries') { |val| val == true || val == false }
+  validate('trace_sampling_enabled') { |val| val == true || val == false }
+  validate('trace_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
+  validate('trace_sampler') { |val| RedisQueuedLocks::Tracing.valid_sampler?(val) }
+  validate('trace_lock_names') { |val| val == :plain || val == :digest || val == :hidden }
+  validate('trace_lock_key_digest_length') { |val| val.is_a?(Integer) && val >= 1 && val <= 64 }
   validate('default_conflict_strategy') do |val|
     # rubocop:disable Layout/MultilineOperationIndentation
     val == :work_through ||

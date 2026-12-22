@@ -30,7 +30,13 @@ module RedisQueuedLocks
         bool instr_sampling_enabled,
         Integer instr_sampling_percent,
         RQL::Instrument::samplerObj instr_sampler,
-        bool instr_sample_this
+        bool instr_sample_this,
+        RQL::tracerObj tracer,
+        bool trace_sampling_enabled,
+        Integer trace_sampling_percent,
+        RQL::Tracing::samplerObj trace_sampler,
+        bool trace_sample_this,
+        Hash[String, untyped]? trace_attributes
       ) -> releaseResult
 
       type fullyReleaseResult = { ok: bool, result: { rel_key_cnt: Integer, tch_queue_cnt: Integer } }

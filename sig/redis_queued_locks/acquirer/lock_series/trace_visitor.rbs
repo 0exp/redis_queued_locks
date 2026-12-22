@@ -1,0 +1,167 @@
+use RedisQueuedLocks as RQL
+
+module RedisQueuedLocks
+  module Acquirer
+    module LockSeries
+      module TraceVisitor
+        def self.start_lock_series: (
+          RQL::tracerObj tracer,
+          bool trace_sampled,
+          Array[String]? lock_keys,
+          RQL::readWriteMode rw_mode,
+          Integer priority,
+          Integer ttl,
+          Integer queue_ttl,
+          Integer? timeout,
+          Integer? retry_count,
+          bool fail_fast,
+          RQL::accessStrategy access_strategy,
+          RQL::conflictStrategy conflict_strategy,
+          bool timed,
+          bool auto_extend,
+          String acq_id,
+          String hst_id,
+          bool lock_index_enabled,
+          Hash[String, untyped]? trace_attributes
+        ) -> untyped?
+
+        def self.finish_lock_series: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          bool acquired,
+          Symbol? result,
+          String? failed_lock_name,
+          RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length,
+          Integer tries,
+          Numeric? acq_time,
+          Numeric? hold_time,
+          ::Exception? error
+        ) -> void
+
+        def self.start_lock_series_acquirement: (
+          RQL::tracerObj tracer,
+          untyped? lock_span,
+          Array[String]? lock_keys,
+          RQL::readWriteMode rw_mode,
+          Integer priority
+        ) -> untyped?
+
+        def self.finish_lock_series_acquirement: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          bool acquired,
+          Symbol? result,
+          bool should_try,
+          Integer tries,
+          ::Exception? error
+        ) -> void
+
+        def self.start_lock_series_try: (
+          RQL::tracerObj tracer,
+          untyped? acq_span,
+          bool trace_lock_try,
+          Array[String]? lock_keys,
+          Integer tries,
+          Integer reentrant_retries
+        ) -> untyped?
+
+        def self.finish_lock_series_try: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          TryToLockSeries::attemptResult? attempt,
+          RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length,
+          ::Exception? error
+        ) -> void
+
+        def self.dead_score_reached__reset_series_position: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Array[String]? lock_keys,
+          Integer priority
+        ) -> void
+
+        def self.lock_try_failed: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Array[String]? lock_keys,
+          Integer tries,
+          Integer reentrant_retries,
+          Symbol result,
+          String? failed_lock_name,
+          RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length
+        ) -> void
+
+        def self.reentrant_lock_is_changed: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Array[String]? lock_keys,
+          Integer reentrant_retries
+        ) -> void
+
+        def self.lock_series_intermediate_lock_obtained: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          String? lock_key,
+          Array[String]? lock_keys
+        ) -> void
+
+        def self.lock_acquirement_timeout: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Array[String]? lock_keys,
+          Integer? timeout
+        ) -> void
+
+        def self.start_lock_series_dequeue: (
+          RQL::tracerObj tracer,
+          untyped? acq_span,
+          Array[String]? lock_keys,
+          RQL::readWriteMode rw_mode,
+          bool unconfirmed_locks
+        ) -> untyped?
+
+        def self.finish_lock_series_dequeue: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          ::Exception? error
+        ) -> void
+
+        def self.start_lock_series_hold: (
+          RQL::tracerObj tracer,
+          untyped? lock_span,
+          Array[String]? lock_keys,
+          RQL::readWriteMode rw_mode,
+          bool timed,
+          bool auto_extend,
+          Integer? max_hold_time_during_auto_extend
+        ) -> untyped?
+
+        def self.finish_lock_series_hold: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Integer? auto_extensions,
+          bool? lock_lost,
+          bool? hold_limit_reached,
+          ::Exception? error
+        ) -> void
+
+        def self.start_lock_series_release: (
+          RQL::tracerObj tracer,
+          untyped? lock_span,
+          Array[String]? lock_keys,
+          RQL::readWriteMode rw_mode
+        ) -> untyped?
+
+        def self.finish_lock_series_release: (
+          RQL::tracerObj tracer,
+          untyped? span,
+          Numeric? decreased_ttl,
+          ::Exception? error
+        ) -> void
+      end
+    end
+  end
+end

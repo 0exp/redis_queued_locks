@@ -10,6 +10,7 @@ target :lib do
   library 'securerandom'
   library 'logger'
   library 'monitor'
+  library 'digest'
 
   configure_code_diagnostics(Steep::Diagnostic::Ruby.strict)
 end

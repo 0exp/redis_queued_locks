@@ -54,7 +54,16 @@ module RedisQueuedLocks
         instr_sampling_enabled: bool,
         instr_sampling_percent: Integer,
         instr_sampler: RQL::Instrument::samplerObj,
-        instr_sample_this: bool
+        instr_sample_this: bool,
+        tracer: RQL::tracerObj,
+        trace_lock_try: bool,
+        trace_sampling_enabled: bool,
+        trace_sampling_percent: Integer,
+        trace_sampler: RQL::Tracing::samplerObj,
+        trace_sample_this: bool,
+        trace_lock_names: RQL::traceLockNames,
+        trace_lock_key_digest_length: Integer,
+        trace_attributes: Hash[String, untyped]?
       ) ?{ (?) -> untyped } -> acquireResult
     end
   end

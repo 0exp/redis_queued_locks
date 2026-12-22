@@ -49,7 +49,11 @@ module RedisQueuedLocks
           Hash[String|Symbol,untyped]? meta,
           bool retry_attempt,
           Hash[Symbol,untyped] acq_process,
-          bool log_sampled
+          bool log_sampled,
+          RQL::tracerObj tracer,
+          untyped? trace_span,
+          bool trace_lock_try,
+          Array[String]? trace_lock_keys
         ) -> attemptResult
 
         private
@@ -169,6 +173,15 @@ module RedisQueuedLocks
           RQL::readWriteMode rw_mode
         ) -> void
 
+        def trace_series_attempt: (
+          RQL::tracerObj tracer,
+          untyped? trace_span,
+          bool trace_lock_try,
+          Array[String]? trace_lock_keys,
+          Array[lockState] lock_states,
+          seriesObstacle? series_obstacle
+        ) -> void
+
         def precheck_lock_series: (
           RC::client rconn,
           RQL::loggerObj logger,
@@ -190,7 +203,11 @@ module RedisQueuedLocks
           Integer lock_index_grace_period,
           bool fail_fast,
           RQL::accessStrategy access_strategy,
-          Array[Integer] ready_locks
+          Array[Integer] ready_locks,
+          RQL::tracerObj tracer,
+          untyped? trace_span,
+          bool trace_lock_try,
+          Array[String]? trace_lock_keys
         ) -> seriesObstacle?
       end
     end

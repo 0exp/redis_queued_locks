@@ -27,7 +27,15 @@ module RedisQueuedLocks
         bool instr_sampling_enabled,
         Integer instr_sampling_percent,
         RQL::Instrument::samplerObj instr_sampler,
-        bool instr_sample_this
+        bool instr_sample_this,
+        RQL::tracerObj tracer,
+        bool trace_sampling_enabled,
+        Integer trace_sampling_percent,
+        RQL::Tracing::samplerObj trace_sampler,
+        bool trace_sample_this,
+        RQL::traceLockNames trace_lock_names,
+        Integer trace_lock_key_digest_length,
+        Hash[String, untyped]? trace_attributes
       ) -> extendResult
 
       private def self.fully_extend_lock_ttl: (

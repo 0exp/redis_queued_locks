@@ -52,8 +52,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::WithAcqTimeout
         # TODO: rewrite these invocations to separated inner-AcquireLock-related modules
         #   in order to remove any dependencies from the other public RQL commands cuz
         #   all AcquireLock logic elements should be fully independent from others as a core;
-        lock_info = RedisQueuedLocks::Acquirer::LockInfo.lock_info(redis, lock_name)
-        queue_info = RedisQueuedLocks::Acquirer::QueueInfo.queue_info(redis, lock_name)
+        lock_info = RedisQueuedLocks::Acquirer::LockInfo.fully_lock_info(redis, lock_name)
+        queue_info = RedisQueuedLocks::Acquirer::QueueInfo.fully_queue_info(redis, lock_name)
 
         # rubocop:disable Metrics/BlockNesting
         raise(

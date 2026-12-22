@@ -1,6 +1,6 @@
 ---
 name: rql-code-review
-description: Code review of redis_queued_locks changes against the project's own invariants and conventions (WATCH/MULTI lock safety, read/write key families and the order between modes, lock request priority bands and their head-driven dead request cleanup, the lock index superset invariant in both lookup modes, one-pass iteration, operation-module independence, long explicit argument lists, log/instrumentation visitors, RBS/Steep, docs sync). Use when the user asks to review / code-review (ревью, код-ревью, проверь изменения) a branch, diff, commit range, PR, staged changes or files of this repository. Also run it automatically on the uncommitted changes when a task in this repository is done and ready to commit, right before asking about the commit (never earlier). Spec files (*_spec.rb) are exempt from style/principle checks until the suite rework; only the coverage of the changed library behavior is checked.
+description: Code review of redis_queued_locks changes against the project's own invariants and conventions (WATCH/MULTI lock safety, read/write key families and the order between modes, lock request priority bands and their head-driven dead request cleanup, the lock index superset invariant in both lookup modes, one-pass iteration, operation-module independence, long explicit argument lists, log/instrumentation/trace visitors and spans, RBS/Steep, docs sync). Use when the user asks to review / code-review (ревью, код-ревью, проверь изменения) a branch, diff, commit range, PR, staged changes or files of this repository. Also run it automatically on the uncommitted changes when a task in this repository is done and ready to commit, right before asking about the commit (never earlier). Spec files (*_spec.rb) are exempt from style/principle checks until the suite rework; only the coverage of the changed library behavior is checked.
 argument-hint: "[uncommitted | base..head | <commit> | pr <N> | staged | <paths...>]"
 ---
 
@@ -65,7 +65,7 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
 | `lib/redis_queued_locks/acquirer/**` | + `acquirer.md`, `arguments.md`, `visitors.md` |
 | `client.rb`, `config.rb`, `swarm.rb` | + `arguments.md` |
 | `swarm/**`, `sig/redis_queued_locks/swarm/**` | + `swarm.md` |
-| `logging/**`, `instrument/**` | + `visitors.md` |
+| `logging/**`, `instrument/**`, `tracing.rb`, `tracing/**`, `lock_keeper/*_visitor.rb` | + `visitors.md` |
 | `sig/**`, `Steepfile`, `rbs_collection.yaml` | `type-checking.md` |
 | `spec/**` | `tests.md` (coverage expectations only, see §3) |
 | `CHANGELOG.md` | `changelog.md` |
@@ -74,8 +74,8 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
 
 - Read every changed method in full, its callers (found by `code-navigation.md`: `findReferences` first, then
   grep), its RBS signature and every copy of duplicated logic. Copies that must change together:
-  - write lock info formatting `LockInfo.lock_info` ↔ `Locks.extract_locks_info`; reader formatting
-    `LockInfo.read_lock_info` ↔ `Locks.read_lock_info`; request formatting `QueueInfo.queue_info` ↔
+  - write lock info formatting `LockInfo.fully_lock_info` ↔ `Locks.extract_locks_info`; reader formatting
+    `LockInfo.read_lock_info` ↔ `Locks.read_lock_info`; request formatting `QueueInfo.fully_queue_info` ↔
     `Queues.extract_queues_info`;
   - `each_lock_name_batch` in `Locks`, `Queues`, `Keys`, `ReleaseAllLocks`, `ReleaseLocksOf`,
     `ReleaseLocksOfAcquirer`, `ReleaseLocksOfHost`,
@@ -93,7 +93,7 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
     band)`): `TryToLock#dead_request_priority` / `pipeline_dead_requests_removal` and `ClearDeadRequests.drop_dead_requests` /
     `drop_dead_requests_by_priority`;
   - the `'priority'` (`Resource.lock_request_priority`) and `'hst_id'` (`Resource.host_identifier_from_acquirer`) fields
-    of a request in `QueueInfo.queue_info` and `Queues.extract_queues_info`;
+    of a request in `QueueInfo.fully_queue_info` and `Queues.extract_queues_info`;
   - lock-family options in `Client#lock`, `#lock!`, `#lock_series`, `#lock_series!` and the keyword lists of
     `AcquireLock.acquire_lock` and `LockSeries.lock_series`.
 - Next version for `@since`/`@version`: the version the unreleased work already uses (`git diff <base> -- lib |
@@ -122,7 +122,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
    writes without `describe 'lock index'` examples (`acquirer.md#16`); a changed pipeline layout without an updated
    `lock state pipeline layout` spec (`acquirer.md#15`); a touched obtaining transaction that the spec
    `the lock obtaining transaction indexes the lock` no longer exercises (it drops the index entry right before the
-   obtaining `MULTI`); a new log/instrumentation event without a fake logger/notifier assertion (`visitors.md#11`).
+   obtaining `MULTI`); a new log/instrumentation event without a fake logger/notifier assertion, a new span, span event or span
+   attribute without a fake tracer assertion of `describe 'tracing'` (`visitors.md#11`, `tests.md#5`).
 2. A changed spec that asserts behavior contradicting the overview/rules, or that can't fail for the behavior
    it claims to check (vacuous expectation, expectation never reached).
 
@@ -310,14 +311,15 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Lifecycle names and semantics identical in both bases (`#7`); a new element is registered everywhere (`#3`);
   status shapes `{ running:, state: }` with `'non_initialized'` and their RBS (`#10`).
 
-### H. Logging and instrumentation (`visitors.md`)
+### H. Logging, instrumentation and tracing (`visitors.md`)
 - Logs/events of `AcquireLock`, `LockSeries` and their mixins go through visitor methods (`#1`); mutation
   modules write one log line and one event inline inside `run_non_critical`, gated by `log_sampled`/`instr_sampled`
   (`acquirer.md#9`).
 - Observability coverage (`logic.md#16`): a new or changed logic that creates/changes/deletes keys without logs and
   instrumentation, a mutation event/log that times an internal part instead of the whole root operation, a mutation
-  payload without `instrument`, a `Client` mutation method without the observability keywords, or instrumented lock
-  info queries are findings; the swarm elements are known debt.
+  payload without `instrument`, a `Client` mutation method without the observability keywords, or logged/instrumented lock
+  info queries are findings; so are info query spans that ignore `trace_info_queries` (disabled: no span, no sampling decision) or
+  carry the lock data instead of a summary; the swarm elements are known debt.
 - Visitor shape: `class << self`, method name = event name (`__` between phase and detail), same name in the
   Log and Instr visitors, first line `return unless log_sampled` (`&& log_lock_try` for `TryToLock` steps), one
   `logger.debug do ... end rescue nil` with `"[redis_queued_locks.<event>] "` and `key => 'value'` pairs, or
@@ -325,7 +327,19 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Parameter order: port, sampled flag, extra gates, `lock_key`, data; `rw_mode` after `access_strategy` (logs) or
   after `lock_key` (instrumentation), user `instrument` last (`#6`). `rw_mode` is the requested mode in
   `AcquireLock`/`TryToLock`/`DequeueFromLockQueue`, the held mode in `YieldExpire`, the series mode in `LockSeries`.
-- Sampling decided once per operation (`Logging.should_log?` / `Instrument.should_instrument?`) and passed down (`#7`).
+- Sampling decided once per operation (`Logging.should_log?` / `Instrument.should_instrument?` / `Tracing.should_trace?`) and passed down (`#7`; tracing: the span is the decision, children/events start only under a non-`nil` span).
+- Tracing (`#15`, overview "Tracing", `logic.md#16`): spans/events of `AcquireLock`, `LockSeries`, `LockKeeper` only through the
+  `TraceVisitor`s; a mutation operation without its span (named after its event, around the `fully_*` call, finished in
+  `ensure` with the error that leaves it); spans finished out of the reverse start order (OpenTelemetry context `detach` is
+  LIFO); a span of the keeper thread other than the opt-in tick root spans (`lock_keeper.trace_ticks`: one per tracer of the
+  traced leases of the tick, linked to their hold spans, finished in reverse order in an `ensure`, a tick only with a traced
+  due lease); an error status for a failure result, an internal timeout (`RedisQueuedLocks::Exception`) or a failed tick (an
+  attribute); `rescue Exception` around user code to capture the error; attribute Hashes built before the guard (an
+  allocation without a span); a lock key attribute that bypasses `trace_lock_names` (`Tracing.lock_key_attribute`/
+  `lock_keys_attribute`, computed once per operation, only when traced); `trace_attributes` merged into a child span or not
+  validated without tracing; a tracer call outside `rescue nil`/`run_non_critical`; a `Client` method that changes keys
+  without `tracer:`/`trace_*` keywords (`trace_attributes:`, `trace_lock_names:` where its span has lock keys); a new
+  span/event/attribute missing in README `### Trace Spans`.
 - Event names and payload keys are public API: no rename/removal without the user's request; no new event on
   the default write success path (`#13`); new or changed log keys/payload keys go to README `## Logging` /
   `### Instrumentation Events` and CHANGELOG (`#14`).
@@ -398,6 +412,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   request of each band only, the most bands of a batch queue + 1 round trips),
   the order degradation with older versions (no safety impact), the queue score as the only order and liveness of a request
   (a separate liveness registry of request deadlines was rejected by the user: don't propose it).
+- Lock keys and `meta` in the messages of the errors recorded by the tracer with `trace_lock_names: :digest`/`:hidden`
+  (overview "Tracing", the user's decision: the mode covers the span attributes only, applications filter the errors).
 - Unused `Resource` methods marked `# NOTE: (debug)` (manual runtime checks, `logic.md#17`); report a debug method
   only when it is wrong for a key family it can get.
 - Known limitations kept by the user: `YieldExpire` write release (`EXPIRE 0`) and ttl decrease without an owner

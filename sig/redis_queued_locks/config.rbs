@@ -48,6 +48,7 @@ module RedisQueuedLocks
           | ("lock_keeper.schedule_slot") -> Integer
           | ("lock_keeper.fiber_interruption_timeout") -> Integer
           | ("lock_keeper.fiber_interruption_wait_step") -> (Float | Integer)
+          | ("lock_keeper.trace_ticks") -> bool
           | ("default_conflict_strategy") -> RedisQueuedLocks::conflictStrategy
           | ("default_access_strategy") -> RedisQueuedLocks::accessStrategy
           | ("lock_priorities") -> Hash[Symbol, Integer]
@@ -58,6 +59,14 @@ module RedisQueuedLocks
           | ("instr_sampling_enabled") -> bool
           | ("instr_sampling_percent") -> Integer
           | ("instr_sampler") -> RedisQueuedLocks::Instrument::samplerObj
+          | ("tracer") -> RedisQueuedLocks::tracerObj
+          | ("trace_lock_try") -> bool
+          | ("trace_info_queries") -> bool
+          | ("trace_sampling_enabled") -> bool
+          | ("trace_sampling_percent") -> Integer
+          | ("trace_sampler") -> RedisQueuedLocks::Tracing::samplerObj
+          | ("trace_lock_names") -> RedisQueuedLocks::traceLockNames
+          | ("trace_lock_key_digest_length") -> Integer
           | ("swarm.auto_swarm") -> bool
           | ("swarm.supervisor.liveness_probing_period") -> Integer
           | ("swarm.probe_hosts.enabled_for_swarm") -> bool

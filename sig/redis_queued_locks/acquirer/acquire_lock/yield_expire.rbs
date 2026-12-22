@@ -37,7 +37,10 @@ module RedisQueuedLocks
           Integer? max_hold_time_during_auto_extend,
           Integer try_start_time,
           RQL::instrObj instrumenter,
-          untyped? instrument
+          untyped? instrument,
+          RQL::tracerObj tracer,
+          untyped? lock_span,
+          String? trace_lock_key
         ) ?{ (?) -> untyped } -> untyped?
 
         private

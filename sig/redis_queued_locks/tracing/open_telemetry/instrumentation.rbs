@@ -1,0 +1,28 @@
+module RedisQueuedLocks
+  module Tracing
+    module OpenTelemetry
+      class Instrumentation
+        NAME: String
+        OPTIONS: Array[String]
+        INSTANCE: Instrumentation
+
+        def self.instance: () -> Instrumentation
+
+        @installed: bool
+
+        attr_reader config: Hash[String, untyped]
+
+        def initialize: () -> void
+        def name: () -> String
+        def version: () -> String
+        def present?: () -> bool
+        def compatible?: () -> bool
+        def installed?: () -> bool
+        def enabled?: (?Hash[Symbol | String, untyped]? config) -> bool
+        def install: (?Hash[Symbol | String, untyped]? config) -> bool
+
+        private def validated_settings: (Hash[Symbol | String, untyped]? config) -> Hash[String, untyped]
+      end
+    end
+  end
+end

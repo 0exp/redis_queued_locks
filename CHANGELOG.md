@@ -1,4 +1,22 @@
 ## [Unreleased]
+### Added
+- *Brand New Feature*: **Tracing**: spans of the lock acquirement, hold and release, of the lock auto extension outcomes and of the lock
+  mutation operations, sampled like logs and instrumentation (see README "Tracing"):
+  - `RedisQueuedLocks::Tracing::OpenTelemetry` tracer (the `opentelemetry-api` gem of your application) or your own tracer (`start_span`, `start_root_span`, `add_event`, `finish_span`);
+  - `RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler`: follows the sampling decision of the current OpenTelemetry trace;
+  - OpenTelemetry SDK instrumentation (opt-in `require 'redis_queued_locks/tracing/open_telemetry/instrumentation'`):
+    `c.use 'RedisQueuedLocks::Tracing::OpenTelemetry'` makes the OpenTelemetry tracer the default of your clients;
+  - `config['tracer']`, `config['trace_lock_try']`, `config['trace_sampling_enabled']`, `config['trace_sampling_percent']`, `config['trace_sampler']`;
+  - `tracer:`, `trace_lock_try:`, `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` options of the traced methods;
+  - `trace_attributes:` option of the traced methods: your custom attributes of the root span of the operation;
+  - `config['trace_lock_names']` / `trace_lock_names:`: lock keys in the span attributes as is (`:plain`), as digests (`:digest`) or none (`:hidden`);
+  - `config['trace_lock_key_digest_length']`: the length of the lock key digests (client-wide, 16 by default);
+  - `config['trace_info_queries']` / `trace_info_queries:`: optional spans of the info queries (`#lock_info`, `#locks`, `#keys`, etc; disabled by default);
+  - `config['lock_keeper.trace_ticks']`: the lock keeper ticks as root spans linked to the hold spans of the extended locks (opt-in);
+- **[Claude instructions]** the observability rules cover tracing (trace visitors, one span per mutation operation, the sampling decision once per operation);
+  the Steep pitfall of type annotations inside the line range of an `ensure`;
+- **[Dev dependencies]** `opentelemetry-sdk`: the specs of the OpenTelemetry tracer (in-memory span exporter);
+- **[CI]** the OpenTelemetry tracer specs also run with the minimal supported `opentelemetry-api` (`1.0.0`) and SDK (`1.0.3`), the RBS stub of the API is checked against the gem;
 
 ## [2.1.0] - 2026-12-15
 ### Added

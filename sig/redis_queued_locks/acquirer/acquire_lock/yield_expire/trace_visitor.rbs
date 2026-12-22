@@ -1,0 +1,46 @@
+use RedisQueuedLocks as RQL
+
+module RedisQueuedLocks
+  module Acquirer
+    module AcquireLock
+      module YieldExpire
+        module TraceVisitor
+          def self.start_lock_hold: (
+            RQL::tracerObj tracer,
+            untyped? lock_span,
+            String? lock_key,
+            RQL::readWriteMode rw_mode,
+            bool timed,
+            bool auto_extend,
+            Integer? max_hold_time_during_auto_extend
+          ) -> untyped?
+
+          def self.finish_lock_hold: (
+            RQL::tracerObj tracer,
+            untyped? span,
+            Integer? auto_extensions,
+            bool? lock_lost,
+            bool? hold_limit_reached,
+            ::Exception? error
+          ) -> void
+
+          def self.start_lock_release: (
+            RQL::tracerObj tracer,
+            untyped? lock_span,
+            String? lock_key,
+            RQL::readWriteMode rw_mode,
+            Symbol release_strategy,
+            bool owner_checked
+          ) -> untyped?
+
+          def self.finish_lock_release: (
+            RQL::tracerObj tracer,
+            untyped? span,
+            Numeric? decreased_ttl,
+            ::Exception? error
+          ) -> void
+        end
+      end
+    end
+  end
+end
