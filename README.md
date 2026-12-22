@@ -4019,6 +4019,9 @@ rql.lock('my_lock', ttl: 5_000) { do_something }
   records the digests of the lock keys (the same lock gives the same digest; the digest length: client-wide
   `config['trace_lock_key_digest_length']`, 16 by default), `trace_lock_names: :hidden` records no lock keys
   (`config['trace_lock_names']` or per call);
+- `trace_lock_names` works with the span attributes only: a recorded error (the `exception` event: `exception.message`, `exception.stacktrace`)
+  keeps its message as is, and the messages of the RQL errors contain the lock keys (the errors of a `timed` block: your `meta` too);
+  filter them on your side (a span processor, the OpenTelemetry Collector) if they should not leave your application;
 - your custom attributes (`trace_attributes: { 'app.request_id' => '...' }`, String keys) are added to the root span of each RQL operation
   (`redis_queued_locks.lock`, `redis_queued_locks.lock_series`, the span of a lock mutation operation), not to its children;
   a Hash with other keys (Symbols would overwrite the RQL attributes) raises `RedisQueuedLocks::ArgumentError` (with or without tracing);
@@ -4199,7 +4202,8 @@ follow `trace_lock_names` (the keys, their digests or nothing); the root span of
 - `failed_lock_key` (the lock that fails the series) in the final attributes of the series span, of the attempt span and in `lock_try_failed`;
 - `lock_series_intermediate_lock_obtained` (`lock_key`, `lock_keys`) and `dead_score_reached__reset_series_position` (`lock_keys`, `priority`)
   events of the acquirement span; `lock_obstacle` names the lock that blocks the attempt (`lock_key`);
-- `unconfirmed_locks` attribute of the dequeue span; `decreased_ttl` of the release span is the decrease of the extended reentrant locks;
+- `unconfirmed_locks` attribute of the dequeue span; `decreased_ttl` of the release span is the decrease of the extended reentrant locks
+  (no attribute without them);
 
 **Lock mutation operations**: one span per operation, the name of the span is the name of its instrumentation event, no events:
 

@@ -40,7 +40,7 @@ module RedisQueuedLocks::Tracing
     # The sampling decision of the operation (computed once per operation, like the log and the
     # instrumentation sampling decisions): the void tracer never traces (no spans to start).
     #
-    # @param tracer [#start_span,#add_event,#finish_span]
+    # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param trace_sampling_enabled [Boolean]
     # @param trace_sample_this [Boolean]
     # @param trace_sampling_percent [Integer]

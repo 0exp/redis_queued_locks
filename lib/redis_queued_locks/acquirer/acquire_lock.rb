@@ -195,7 +195,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
     #   - marks the method that everything should be instrumneted
     #     despite the enabled instrumentation sampling;
     #   - makes sense when instrumentation sampling is enabled;
-    # @option tracer [#start_span,#add_event,#finish_span]
+    # @option tracer [#start_span,#start_root_span,#add_event,#finish_span]
     #   - the tracer of the lock acquirement spans (see `RedisQueuedLocks::Tracing`);
     #   - pre-configured in `config['tracer']`;
     # @option trace_lock_try [Boolean]

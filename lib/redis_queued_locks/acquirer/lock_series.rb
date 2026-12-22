@@ -134,7 +134,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #   See `AcquireLock.acquire_lock`.
     # @option instr_sample_this [Boolean]
     #   See `AcquireLock.acquire_lock`.
-    # @option tracer [#start_span,#add_event,#finish_span]
+    # @option tracer [#start_span,#start_root_span,#add_event,#finish_span]
     #   See `AcquireLock.acquire_lock`.
     # @option trace_lock_try [Boolean]
     #   The span of each attempt of the series (`redis_queued_locks.lock_series.try`).
@@ -831,9 +831,14 @@ module RedisQueuedLocks::Acquirer::LockSeries
             release_error = error
             raise
           ensure
-            TraceVisitor.finish_lock_series_release(
-              tracer, release_span, decreased_ttl, release_error
-            )
+            # NOTE: (tracing) the ttl is decreased for the extended reentrant locks only
+            if release_span
+              ttl_is_decreased =
+                acq_process[:lock_processes].include?(:extendable_conflict_work_through)
+              TraceVisitor.finish_lock_series_release(
+                tracer, release_span, ttl_is_decreased ? decreased_ttl : nil, release_error
+              )
+            end
           end
 
           acq_process[:rel_ts] = Time.now.to_f

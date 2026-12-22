@@ -5701,6 +5701,22 @@ RSpec.shared_examples 'redis_queued_locks' do
       expect(tracer.span('redis_queued_locks.lock_series.release')[:attributes]).to eq(
         { lock_keys:, rw_mode: :write }
       )
+      # NOTE: no extended reentrant locks: nothing is decreased
+      expect(tracer.span('redis_queued_locks.lock_series.release')[:finish_attributes]).to eq(
+        { decreased_ttl: nil }
+      )
+
+      # NOTE: the ttl of the extended reentrant lock is decreased after the block
+      client.lock('trace.series.a', ttl: 10_000) do
+        tracer.spans.clear
+        client.lock_series(
+          'trace.series.a', 'trace.series.b',
+          ttl: 5_000, conflict_strategy: :extendable_work_through
+        ) { nil }
+        expect(tracer.span('redis_queued_locks.lock_series.release')[:finish_attributes]).to match(
+          { decreased_ttl: be_between(1, 5_000) }
+        )
+      end
 
       other_client = RedisQueuedLocks::Client.new(redis)
       other_client.lock('trace.series.b', ttl: 10_000)
@@ -5734,6 +5750,97 @@ RSpec.shared_examples 'redis_queued_locks' do
       expect(tracer.lifo_violations).to eq(0)
       other_client.clear_locks
       expect(client.keys).to be_empty
+    end
+
+    specify 'dead_requests_dropped: the dead requests dropped by the attempt and the pre-check' do
+      tracer = test_tracer_class.new
+      client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = tracer
+        config['retry_count'] = 2
+      end
+      holder_client = RedisQueuedLocks::Client.new(redis)
+      hold_lock = lambda do |lock_name|
+        Thread.new { holder_client.lock(lock_name, ttl: 10_000) }.join
+      end
+      add_dead_request = lambda do |lock_name, priority|
+        redis.call(
+          'ZADD', "rql:lock_queue:#{lock_name}",
+          RedisQueuedLocks::Resource.calc_initial_acquirer_position(priority) - 60,
+          "rql:acq:1/2/3/4/dead#{priority}"
+        )
+      end
+      dropped_event = lambda do |lock_name, *priorities|
+        {
+          name: 'dead_requests_dropped',
+          attributes: {
+            lock_key: "rql:lock:#{lock_name}",
+            dead_acq_ids: priorities.map { |priority| "rql:acq:1/2/3/4/dead#{priority}" },
+            dead_priorities: priorities
+          }
+        }
+      end
+      dropped_events = lambda do |span|
+        span[:events].select { |event| event[:name] == 'dead_requests_dropped' }
+      end
+      # NOTE: the state between the failed attempt and the pre-check of its retry
+      before_retry = nil
+      [
+        RedisQueuedLocks::Acquirer::AcquireLock, RedisQueuedLocks::Acquirer::LockSeries
+      ].each do |acquirer|
+        allow(acquirer).to receive(:delay_execution) { before_retry.call }
+      end
+
+      aggregate_failures '#lock: the attempt' do
+        add_dead_request.call('trace.dead', 100)
+        add_dead_request.call('trace.dead', 50)
+        expect(client.lock('trace.dead', ttl: 10_000)).to include(ok: true)
+        expect(tracer.span('redis_queued_locks.lock.acquire')[:events]).to eq(
+          [dropped_event.call('trace.dead', 100, 50)]
+        )
+        client.unlock('trace.dead')
+      end
+
+      aggregate_failures '#lock: the failed pre-check (the event of the attempt span)' do
+        hold_lock.call('trace.dead')
+        before_retry = -> { add_dead_request.call('trace.dead', 9) }
+        tracer.spans.clear
+        expect(client.lock('trace.dead', trace_lock_try: true)).to include(ok: false)
+        expect(dropped_events.call(tracer.span('redis_queued_locks.lock.acquire'))).to eq([])
+        expect(tracer.span('redis_queued_locks.lock.try', 0)[:events]).to match(
+          [include(name: 'lock_obstacle')]
+        )
+        expect(tracer.span('redis_queued_locks.lock.try', 1)[:events]).to match(
+          [dropped_event.call('trace.dead', 9), include(name: 'lock_obstacle')]
+        )
+      end
+
+      aggregate_failures '#lock: the pre-check of the attempt that obtains the lock' do
+        before_retry = lambda do
+          holder_client.unlock('trace.dead')
+          # NOTE: `#unlock` drops the lock request queue too
+          add_dead_request.call('trace.dead', 9)
+        end
+        tracer.spans.clear
+        expect(client.lock('trace.dead', ttl: 10_000)).to include(ok: true)
+        expect(dropped_events.call(tracer.span('redis_queued_locks.lock.acquire'))).to eq(
+          [dropped_event.call('trace.dead', 9)]
+        )
+        client.unlock('trace.dead')
+      end
+
+      aggregate_failures '#lock_series: the attempt and the pre-check' do
+        add_dead_request.call('trace.dead.b', 50)
+        hold_lock.call('trace.dead.a')
+        before_retry = -> { add_dead_request.call('trace.dead.a', 9) }
+        tracer.spans.clear
+        expect(client.lock_series('trace.dead.a', 'trace.dead.b', detailed_result: true))
+          .to include(ok: false)
+        expect(dropped_events.call(tracer.span('redis_queued_locks.lock_series.acquire'))).to eq(
+          [dropped_event.call('trace.dead.b', 50), dropped_event.call('trace.dead.a', 9)]
+        )
+        holder_client.clear_locks
+      end
+      expect(tracer.lifo_violations).to eq(0)
     end
 
     specify 'lock mutation operations: one span per operation with the data of its event' do
@@ -6350,6 +6457,16 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(lock_span.events.map(&:name)).to eq(['exception'])
         expect(lock_span.events.first.attributes).to include(
           'exception.type' => 'RedisQueuedLocks::LockAlreadyObtainedError'
+        )
+        # NOTE: `trace_lock_names` works with the attributes: the error message is recorded as is
+        otel_exporter.reset
+        expect do
+          client.lock!('otel.held', fail_fast: true, trace_lock_names: :hidden)
+        end.to raise_error(RedisQueuedLocks::LockAlreadyObtainedError)
+        hidden_span = otel_spans.call['redis_queued_locks.lock']
+        expect(hidden_span.attributes).not_to include('redis_queued_locks.lock_key')
+        expect(hidden_span.events.first.attributes['exception.message']).to include(
+          'rql:lock:otel.held'
         )
         acquire_span = spans['redis_queued_locks.lock.acquire']
         expect(acquire_span.events.map(&:name)).to eq(%w[lock_try_failed exception])

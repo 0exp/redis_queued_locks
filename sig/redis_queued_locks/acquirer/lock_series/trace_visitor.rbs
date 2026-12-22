@@ -158,7 +158,7 @@ module RedisQueuedLocks
         def self.finish_lock_series_release: (
           RQL::tracerObj tracer,
           untyped? span,
-          Numeric decreased_ttl,
+          Numeric? decreased_ttl,
           ::Exception? error
         ) -> void
       end

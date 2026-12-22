@@ -412,7 +412,8 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
 
     # @param tracer [#start_span,#start_root_span,#add_event,#finish_span]
     # @param span [Any,NilClass]
-    # @param decreased_ttl [Numeric] The decreased ttl of the extended reentrant locks (ms).
+    # @param decreased_ttl [Numeric,NilClass]
+    #   The decrease of the ttl of the extended reentrant locks (ms, `nil`: no extended locks).
     # @param error [Exception,NilClass]
     # @return [void]
     #

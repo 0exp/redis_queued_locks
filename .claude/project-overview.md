@@ -644,6 +644,9 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   `Tracing.lock_key_attribute`/`lock_keys_attribute(keys, trace_lock_names, trace_lock_key_digest_length)` compute the traced keys once per operation and only when traced
   (`trace_lock_key`/`trace_lock_keys` passed down to the attempt, the hold, the release and the lease: `Lease#trace_lock_key(index)`);
   `failed_lock_key` of the series goes through the same mode; `Tracing.validate_lock_names!` always (Step 0.1 / before the span).
+  The mode covers the attributes only: recorded errors keep their messages with the lock keys (and the `meta` of the `timed` block errors)
+  in `exception.message`/`exception.stacktrace` (the user's decision: the lock data of the errors is kept for the future work with
+  exceptions, applications filter it themselves; documented in README "Tracing" Semantics).
 - Keeper ticks (`config['lock_keeper.trace_ticks']`, client-wide, `false` by default, read by `LockKeeper#load_settings`): a tick with
   a due lease that has a `trace_span` is a root span `redis_queued_locks.lock_keeper.tick` per distinct tracer of these leases
   (`start_tick_spans`: `compare_by_identity` grouping), linked to their hold spans (one tick extends the locks of many blocks: it can

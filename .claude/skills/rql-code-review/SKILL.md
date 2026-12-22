@@ -411,6 +411,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   request of each band only, the most bands of a batch queue + 1 round trips),
   the order degradation with older versions (no safety impact), the queue score as the only order and liveness of a request
   (a separate liveness registry of request deadlines was rejected by the user: don't propose it).
+- Lock keys and `meta` in the messages of the errors recorded by the tracer with `trace_lock_names: :digest`/`:hidden`
+  (overview "Tracing", the user's decision: the mode covers the span attributes only, applications filter the errors).
 - Unused `Resource` methods marked `# NOTE: (debug)` (manual runtime checks, `logic.md#17`); report a debug method
   only when it is wrong for a key family it can get.
 - Known limitations kept by the user: `YieldExpire` write release (`EXPIRE 0`) and ttl decrease without an owner
