@@ -14,7 +14,8 @@
   - `config['trace_info_queries']` / `trace_info_queries:`: optional spans of the info queries (`#lock_info`, `#locks`, `#keys`, etc; disabled by default);
   - `config['lock_keeper.trace_ticks']`: the lock keeper ticks as root spans linked to the hold spans of the extended locks (opt-in);
 - **[Claude instructions]** the observability rules cover tracing (trace visitors, one span per mutation operation, the sampling decision once per operation);
-  the Steep pitfall of type annotations inside the line range of an `ensure`;
+  the rules of the tracer port, the span attributes and the OpenTelemetry adapter; a version bump rebuilds the lockfile of the minimal
+  OpenTelemetry bundle; the Steep pitfall of type annotations inside the line range of an `ensure`;
 - **[Dev dependencies]** `opentelemetry-sdk`: the specs of the OpenTelemetry tracer (in-memory span exporter);
 - **[CI]** the OpenTelemetry tracer specs also run with the minimal supported `opentelemetry-api` (`1.0.0`) and SDK (`1.0.3`), the RBS stub of the API is checked against the gem;
 

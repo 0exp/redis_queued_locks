@@ -4856,7 +4856,7 @@ bundle exec rake "rspec:parallel[spec/redis_queued_locks_spec.rb]" # spec files/
 - Tests of the [OpenTelemetry tracer](#tracing) and of its [SDK instrumentation](#opentelemetry-instrumentation) with the minimal supported
   `opentelemetry-api` (`1.0.0`) and `opentelemetry-sdk` (`1.0.3`, see [Requirements](#requirements)): the bundle of
   `gemfiles/opentelemetry_api_min.gemfile` (the gems of `Gemfile` + the minimal API; rebuild its lockfile from `Gemfile.lock` after a
-  change of the dependencies: see the gemfile):
+  change of the dependencies or a version bump: see the gemfile):
 ```shell
 BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle install
 BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'

@@ -24,7 +24,7 @@ Applies to every commit Claude makes in this repository (no `paths:` scope: alwa
 3. Summary: a short, meaningful description of what the change does (the feature or the fix), not of the process (`changes`, `updates`, `fixes`, `wip` alone are not allowed). Lowercase start (code identifiers keep their spelling), no trailing period, imperative mood, aim for <= 72 characters in total.
 4. Several features in one commit: list each feature in at most two words, comma-separated: `[read-write-locks] unlock_read, extend all-readers, rw_mode info`. Don't use `+` chains or sentences for lists.
 5. Unrelated areas: prefer separate commits per area; if one commit is unavoidable, use the historical form `[a] + [b]` with a 1-2 word summary per scope.
-6. Releases: `[gem] bump to X.Y.Z`. Never add ` (#N)` by hand.
+6. Releases: `[gem] bump to X.Y.Z`. Never add ` (#N)` by hand. A bump changes `version.rb`, `CHANGELOG.md`, `Gemfile.lock` and `gemfiles/opentelemetry_api_min.gemfile.lock` (both lockfiles contain the version of the gem; the second one is installed frozen in CI, so a stale one fails the `tests` job; the rebuild command is in the gemfile).
 
 **When to commit**
 7. Never commit on your own. When a step with changes reaches completion, ask the user for permission to commit and wait for the answer:
