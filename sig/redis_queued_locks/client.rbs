@@ -258,10 +258,50 @@ module RedisQueuedLocks
     ) -> RQL::Acquirer::ReleaseReadLock::releaseResult
     alias release_read_lock unlock_read
 
-    def locked?: (String lock_name) -> bool
-    def queued?: (String lock_name) -> bool
-    def lock_info: (String lock_name) -> RQL::Acquirer::LockInfo::lockInfo?
-    def queue_info: (String lock_name) -> RQL::Acquirer::QueueInfo::queueInfo?
+    def locked?: (
+      String lock_name,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> bool
+    def queued?: (
+      String lock_name,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> bool
+    def lock_info: (
+      String lock_name,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::LockInfo::lockInfo?
+    def queue_info: (
+      String lock_name,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_lock_names: RQL::traceLockNames,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::QueueInfo::queueInfo?
 
     def current_acquirer_id: (
       ?process_id: Integer|String,
@@ -428,18 +468,105 @@ module RedisQueuedLocks
     ) -> RQL::Acquirer::ReleaseLocksOfHost::releaseResult
     alias release_locks_of_host clear_locks_of_host
 
-    def locks: (?scan_size: Integer, ?with_info: bool) -> RQL::Acquirer::Locks::locks
-             | (?scan_size: Integer, ?with_info: true) -> RQL::Acquirer::Locks::locksInfo
-             | (?scan_size: Integer, ?with_info: false) -> RQL::Acquirer::Locks::lockList
+    def locks: (
+      ?scan_size: Integer,
+      ?with_info: bool,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Locks::locks
+             | (
+      ?scan_size: Integer,
+      ?with_info: true,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Locks::locksInfo
+             | (
+      ?scan_size: Integer,
+      ?with_info: false,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Locks::lockList
 
-    def locks_info: (?scan_size: Integer) -> RQL::Acquirer::Locks::locksInfo
+    def locks_info: (
+      ?scan_size: Integer,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Locks::locksInfo
 
-    def queues: (?scan_size: Integer, ?with_info: bool) -> RQL::Acquirer::Queues::queues
-              | (?scan_size: Integer, ?with_info: true) -> RQL::Acquirer::Queues::queuesInfo
-              | (?scan_size: Integer, ?with_info: false) -> RQL::Acquirer::Queues::queueList
+    def queues: (
+      ?scan_size: Integer,
+      ?with_info: bool,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Queues::queues
+              | (
+      ?scan_size: Integer,
+      ?with_info: true,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Queues::queuesInfo
+              | (
+      ?scan_size: Integer,
+      ?with_info: false,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Queues::queueList
 
-    def queues_info: (?scan_size: Integer) -> RQL::Acquirer::Queues::queuesInfo
-    def keys: (?scan_size: Integer) -> RQL::Acquirer::Keys::keyList
+    def queues_info: (
+      ?scan_size: Integer,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Queues::queuesInfo
+    def keys: (
+      ?scan_size: Integer,
+      ?tracer: RQL::tracerObj,
+      ?trace_info_queries: bool,
+      ?trace_sampling_enabled: bool,
+      ?trace_sampling_percent: Integer,
+      ?trace_sampler: RQL::Tracing::samplerObj,
+      ?trace_sample_this: bool,
+      ?trace_attributes: Hash[String, untyped]?
+    ) -> RQL::Acquirer::Keys::keyList
 
     def clear_dead_requests: (
       ?dead_ttl: Integer,

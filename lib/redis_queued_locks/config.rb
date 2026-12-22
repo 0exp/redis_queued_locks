@@ -53,6 +53,7 @@ class RedisQueuedLocks::Config
   setting('instr_sampler', RedisQueuedLocks::Instrument::Sampler)
   setting('tracer', RedisQueuedLocks::Tracing::VoidTracer)
   setting('trace_lock_try', false)
+  setting('trace_info_queries', false)
   setting('trace_sampling_enabled', false)
   setting('trace_sampling_percent', 15)
   setting('trace_sampler', RedisQueuedLocks::Tracing::Sampler)
@@ -138,6 +139,7 @@ class RedisQueuedLocks::Config
   validate('instr_sampler') { |val| RedisQueuedLocks::Instrument.valid_sampler?(val) }
   validate('tracer') { |val| RedisQueuedLocks::Tracing.valid_interface?(val) }
   validate('trace_lock_try') { |val| val == true || val == false }
+  validate('trace_info_queries') { |val| val == true || val == false }
   validate('trace_sampling_enabled') { |val| val == true || val == false }
   validate('trace_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
   validate('trace_sampler') { |val| RedisQueuedLocks::Tracing.valid_sampler?(val) }

@@ -3,6 +3,8 @@ use RedisClient as RC
 module RedisQueuedLocks
   module Acquirer
     module Queues
+      extend RedisQueuedLocks::Utilities
+
       type queueList = Set[String]
       type queuesInfo = Set[{ queue: String, requests: Array[Hash[String,String|Integer|Float|nil]] }]
       type queues = queueList | queuesInfo
@@ -11,7 +13,21 @@ module RedisQueuedLocks
         RC::client redis_client,
         scan_size: Integer,
         with_info: bool,
-        lock_index_enabled: bool
+        lock_index_enabled: bool,
+        tracer: RedisQueuedLocks::tracerObj,
+        trace_info_queries: bool,
+        trace_sampling_enabled: bool,
+        trace_sampling_percent: Integer,
+        trace_sampler: RedisQueuedLocks::Tracing::samplerObj,
+        trace_sample_this: bool,
+        trace_attributes: Hash[String, untyped]?
+      ) -> queues
+
+      private def self.fully_queues: (
+        RC::client redis_client,
+        Integer scan_size,
+        bool with_info,
+        bool lock_index_enabled
       ) -> queues
 
       private def self.scan_queues: (RC::client redis_client, Integer scan_size) -> queueList

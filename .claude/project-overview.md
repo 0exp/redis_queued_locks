@@ -159,11 +159,11 @@ without a span. The path of a trace through the components:
 OpenTelemetry::SDK.configure { c.use 'RedisQueuedLocks::Tracing::OpenTelemetry' }   (opt-in: tracing/open_telemetry/instrumentation.rb)
   │                                                     Config defaults of new clients: tracer, trace_sampler, the given options
   ▼
-Config (config.rb)                                      tracer, trace_lock_try, trace_sampling_*, trace_sampler, trace_lock_names,
+Config (config.rb)                                      tracer, trace_lock_try, trace_info_queries, trace_sampling_*, trace_sampler, trace_lock_names,
   │                                                     trace_lock_key_digest_length, lock_keeper.trace_ticks (validators:
   │                                                     Tracing.valid_interface? / valid_sampler?)
   ▼
-Client (14 traced methods)                              tracer:, trace_sampling_*:, trace_sample_this:, trace_lock_names:,
+Client (14 traced methods + 9 opt-in info queries)      tracer:, trace_sampling_*:, trace_sample_this:, trace_lock_names:,
   │                                                     trace_attributes: per call; trace_lock_key_digest_length client-wide
   ▼
 Tracing.should_trace? (once per operation)              tracer + enabled + sample_this + percent + sampler -> trace_sampled
@@ -180,6 +180,9 @@ Tracing.should_trace? (once per operation)              tracer + enabled + sampl
   │
   ├──▶ mutation modules (ReleaseLock, ..., ReindexLocks)  one inline span per operation named after its event, around fully_*
   │
+  ├──▶ info queries (IsLocked, ..., Keys)               opt-in (trace_info_queries, checked before should_trace?): one inline span
+  │                                                     per query around fully_*, no logs and events
+  │
   └──▶ tracer port (duck-typed)                         VoidTracer (default) | Tracing::OpenTelemetry (adapter: global provider,
                                                         Context attach/detach, prefixed attributes, SpanHandle) | own tracer
 ```
@@ -191,7 +194,8 @@ Tracing.should_trace? (once per operation)              tracer + enabled + sampl
   (`trace_lock_names`); custom attributes on the root span only; tracer calls never raise into the lock path (`rescue nil`,
   `run_non_critical`); no OpenTelemetry `require` in `lib/` (the API of the application; the SDK instrumentation is an
   opt-in file).
-- Not traced: lock info queries, the swarm (known debt), the argument validation of Step 0.
+- Not traced: lock info queries by default (opt-in: `trace_info_queries`), the swarm with its info methods (known debt), the argument
+  validation of Step 0.
 - Details (port, sampling, the span tree, events, attributes, lock names, ticks, timing): "Tracing" below; the public
   description: README "Tracing".
 
@@ -566,7 +570,7 @@ trace sampling options, `trace_sample_this`, `trace_lock_names`, `trace_attribut
 `reindex_locks`. Observability rule (`logic.md#16`): logic that changes keys is logged and instrumented, the lock
 acquirement per meaningful outcome (visitors; `lock_obtaining_failed` with the failure `result` also before a raised
 acquirement error), each mutation operation with one log line + one event of the whole operation (the same name and data,
-`instrument` last in the payload, inline in the module); lock info queries are neither; the swarm is known debt.
+`instrument` last in the payload, inline in the module); lock info queries are neither (only optional spans: `trace_info_queries`); the swarm is known debt.
 Lock events (`lock_obtained`, `reentrant_lock_obtained`, `extendable_reentrant_lock_obtained`,
 `lock_hold_and_release`, `reentrant_lock_hold_completes`) carry `rw_mode` (requested mode) in the payload;
 lock series events (`lock_series_*`) carry the mode of the series (`lock_series_obtained` and `lock_series_hold_and_release` also `reentrant_lock_keys`,
@@ -626,18 +630,26 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
 - Mutation operations: one span per operation (inline, two-layer pattern of `acquirer.md`): name = the instrumentation event,
   start attributes = the request data of the payload, final attributes = the result data (no `at`/`*_time`/`instrument`), started
   after the argument validation, finished around the `fully_*` call only (`NO_ATTRIBUTES` when it raised: no result).
+- Info queries (`config['trace_info_queries']` / `trace_info_queries:`, `false` by default): `locked?`, `queued?`, `lock_info`, `queue_info`,
+  `locks`(`_info`), `queues`(`_info`), `keys` = one span per query (`redis_queued_locks.is_locked`, `.is_queued`, `.lock_info`,
+  `.queue_info`, `.locks`, `.queues`, `.keys`; `*_info` of the lists is the span of the list with `with_info: true`), inline in the
+  module around `fully_*`: start attributes = the request (`lock_key`, `lock_key_queue`; `scan_size`, `with_info`, `lock_index_enabled`), final =
+  a summary (`locked`; `queued`; `found`, `rw_mode`; `found`, `req_cnt`; `lock_cnt`/`queue_cnt`/`key_cnt`), never the lock data itself. The option is a
+  gate before the sampling: disabled = no span and no sampling decision, `trace_sample_this` does not enable it. The tracing arguments are
+  validated always. `WithAcqTimeout` calls the untraced public helpers `LockInfo.fully_lock_info`/`QueueInfo.fully_queue_info` (the details of a
+  timeout error are not a user's query). The swarm info methods are not covered (swarm tracing).
 - Status: an error only for an exception that leaves RQL (`rescue ::StandardError, ::Timeout::ExitException => error` + `raise`,
   never `rescue Exception`); a failure result (`{ ok: false }`) is attributes (`acquired: false`, `result`); the internal
   timeout that interrupts an attempt ends the attempt span without an error (`result: :interrupted`).
 - Attributes: the instrumentation payload keys (`lock_key`, `rw_mode`, `priority`, `acq_id`, ...) and the values of the payloads; the
   attribute Hashes are built after the guards (no allocation without a span), `Tracing::NO_ATTRIBUTES` for empty ones.
-- Custom attributes (`trace_attributes:`, all 14 traced `Client` methods, `nil` by default, no config: like `instrument:`): a Hash with
+- Custom attributes (`trace_attributes:`, all 14 traced `Client` methods and the info queries, `nil` by default, no config: like `instrument:`): a Hash with
   String keys merged into the start attributes of the root span of the operation only (`redis_queued_locks.lock`, `.lock_series`, the
   span of a mutation operation; never the children, the events or the tick spans); validated always, traced or not
   (`Tracing.validate_attributes!`: AcquireLock/LockSeries Step 0.1, the mutation modules before the span; Symbol keys would overwrite
   the RQL attributes).
 - Lock names (`config['trace_lock_names']` / `trace_lock_names:` of the methods whose spans carry lock keys: `lock`, `lock!`,
-  `lock_series`, `lock_series!`, `unlock`, `unlock_read`, `extend_lock_ttl`): `:plain` (the keys), `:digest` (the first
+  `lock_series`, `lock_series!`, `unlock`, `unlock_read`, `extend_lock_ttl`, `locked?`, `queued?`, `lock_info`, `queue_info`): `:plain` (the keys), `:digest` (the first
   `config['trace_lock_key_digest_length']` hex chars of the SHA-256 of the key, 16 by default, 1..64, `digest` stdlib; client-wide like
   `lock_index_enabled`: read by `Client` and forwarded as an internal keyword/positional next to `trace_lock_names`, never a per-call
   option: one key gives one digest in all operations of the client), `:hidden` (`nil`: dropped by the adapter);
@@ -666,7 +678,8 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   options; once per process; affects the clients created afterwards only (`Config#initialize` copies the defaults); an invalid
   option raises `RedisQueuedLocks::ArgumentError`, which the registry reports to `OpenTelemetry.handle_error`. The SDK side
   (`registry`, `Registry#register`) is in `sig/vendor/opentelemetry.rbs`; the minimal SDK (1.0.3) runs its spec in CI.
-- Not traced: lock info queries, the swarm (known debt, like its logs), the argument validation.
+- Not traced: the swarm with its info methods (known debt, like its logs), the argument validation; lock info queries unless
+  `trace_info_queries` is enabled.
 - Timing: spans are finished in the thread of the lock, the acquirement span after the obtaining and the hold span before the release
   (inside the hold): a synchronous span processor exports in the critical section (README recommends `BatchSpanProcessor`); the time of
   a mutation operation (`rel_time`, ...) is measured right after its `fully_*` call, before the span is finished.
@@ -724,7 +737,7 @@ acquirer/host ids with `inspect` (strings of different encodings can not be conc
 | Identity | `uniq_identifier` (lambda → `Resource.calc_uniq_identity`) |
 | Logging | `logger` (VoidLogger), `log_lock_try`, `log_sampling_enabled`, `log_sampling_percent` (15), `log_sampler` |
 | Instrumentation | `instrumenter` (VoidNotifier), `instr_sampling_enabled`, `instr_sampling_percent` (15), `instr_sampler` |
-| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`), `trace_lock_names` (`:plain`, `:digest`, `:hidden`), `trace_lock_key_digest_length` (16, client-wide) |
+| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_info_queries` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`), `trace_lock_names` (`:plain`, `:digest`, `:hidden`), `trace_lock_key_digest_length` (16, client-wide) |
 | Errors | `detailed_acq_timeout_error` (false) |
 | Swarm | `swarm.auto_swarm` (false), `swarm.supervisor.liveness_probing_period` (2 s), `swarm.probe_hosts.*` (enabled, `probe_period` 2 s, `redis_config.*`), `swarm.flush_zombies.*` (enabled, `zombie_ttl` 15000 ms, scan sizes 500, `zombie_flush_period` 10, `redis_config.*`) |
 

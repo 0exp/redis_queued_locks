@@ -29,10 +29,11 @@ end
 # - the defaults of the clients created after the installation (a client copies the defaults when
 #   it is created); the config of a client still wins (`Client.new(redis) { |config| ... }`);
 # - options (Symbol or String keys): `enabled` (`false`: not installed) and the tracing config keys
-#   (`trace_lock_try`, `trace_sampling_enabled`, `trace_sampling_percent`, `trace_sampler`,
-#   `trace_lock_names`, `trace_lock_key_digest_length`, `lock_keeper.trace_ticks`), validated like
-#   the config values: an invalid option fails the installation (`RedisQueuedLocks::ArgumentError`:
-#   the registry of the SDK reports it to `OpenTelemetry.handle_error`, nothing is changed);
+#   (`trace_lock_try`, `trace_info_queries`, `trace_sampling_enabled`, `trace_sampling_percent`,
+#   `trace_sampler`, `trace_lock_names`, `trace_lock_key_digest_length`,
+#   `lock_keeper.trace_ticks`), validated like the config values: an invalid option fails the
+#   installation (`RedisQueuedLocks::ArgumentError`: the registry of the SDK reports it to
+#   `OpenTelemetry.handle_error`, nothing is changed);
 # - installed once per process (the duck-typed protocol of the instrumentation registry, like
 #   `OpenTelemetry::Instrumentation::Base`: `name`, `version`, `install`, `installed?`,
 #   `present?`, `compatible?`, `enabled?`, `config`; RQL has no dependency on the
@@ -57,6 +58,7 @@ class RedisQueuedLocks::Tracing::OpenTelemetry::Instrumentation
   # @since 2.2.0
   OPTIONS = %w[
     trace_lock_try
+    trace_info_queries
     trace_sampling_enabled
     trace_sampling_percent
     trace_sampler

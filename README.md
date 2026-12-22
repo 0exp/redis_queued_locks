@@ -598,6 +598,12 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   config['trace_lock_try'] = false
 
   # (default: false)
+  # - traces the info queries (`#locked?`, `#queued?`, `#lock_info`, `#queue_info`, `#locks`, `#locks_info`, `#queues`,
+  #   `#queues_info`, `#keys`): one span per query (see "Tracing");
+  # - disabled by default: no spans and no sampling decisions of these methods;
+  config['trace_info_queries'] = false
+
+  # (default: false)
   # - enables <trace sampling>: only the configured percent of RQL cases will be traced;
   # - disabled by default;
   # - works in tandem with <config['trace_sampling_percent']> and <config['trace_sampler']> configs;
@@ -1451,6 +1457,8 @@ client.lock_series!("x", "y", "z") { ...some_code... }
 <sup>\[[back to top](#usage)\]</sup>
 
 - get the lock information;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_lock_names:`, `trace_attributes:`, see [Tracing](#tracing));
 - returns `nil` if lock does not exist;
 - lock data (`Hash<String,String|Integer>`):
   - `"lock_key"` - `string` - lock key in redis;
@@ -1605,6 +1613,8 @@ lock acquirers and their position in queue. The queue of write lock requests is 
 (`"queue" => []`) when only the queue of read lock requests exists.
 
 - get the lock queue information;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_lock_names:`, `trace_attributes:`, see [Tracing](#tracing));
 - queue represents the ordered set of lock key reqests:
   - set is ordered by score in ASC manner (inside the Redis Set);
   - score is represented as a timestamp when the lock request was made shifted by the
@@ -1658,6 +1668,8 @@ rql.queue_info("your_lock_name")
 <sup>\[[back to top](#usage)\]</sup>
 
 - is the lock obtaied or not?
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_lock_names:`, `trace_attributes:`, see [Tracing](#tracing));
 
 ```ruby
 rql.locked?("your_lock_name") # => true/false
@@ -1670,6 +1682,8 @@ rql.locked?("your_lock_name") # => true/false
 <sup>\[[back to top](#usage)\]</sup>
 
 - is the lock queued for obtain / has requests for obtain?
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_lock_names:`, `trace_attributes:`, see [Tracing](#tracing));
 
 ```ruby
 rql.queued?("your_lock_name") # => true/false
@@ -2508,6 +2522,8 @@ rql.extend_lock_ttl("my_lock", 5_000) # NOTE: add 5_000 milliseconds
 <sup>\[[back to top](#usage)\]</sup>
 
 - get list of obtained locks;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_attributes:`, see [Tracing](#tracing));
 - uses redis `SCAN` under the hood;
 - (the enabled [Lock Index](#lock-index)) uses the lock index under the hood (one `ZSCAN` pass, the keyspace is never scanned):
   keys without the lock index entry (keys of older RQL versions) are not found (see [#reindex_locks](#reindex_locks));
@@ -2544,6 +2560,8 @@ rql.locks # or rql.locks(scan_size: 123)
 <sup>\[[back to top](#usage)\]</sup>
 
 - get list of lock request queues;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_attributes:`, see [Tracing](#tracing));
 - uses redis `SCAN` under the hood;
 - (the enabled [Lock Index](#lock-index)) uses the lock index under the hood (one `ZSCAN` pass, the keyspace is never scanned):
   keys without the lock index entry (keys of older RQL versions) are not found (see [#reindex_locks](#reindex_locks));
@@ -2581,6 +2599,8 @@ rql.queues # or rql.queues(scan_size: 123)
 
 - get list of taken locks and queues (all the existing keys of the locks: locks, lock queues, read locks registries,
   read lock queues, read lock data);
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_attributes:`, see [Tracing](#tracing));
 - uses redis `SCAN` under the hood (all `rql:lock*` keys);
 - (the enabled [Lock Index](#lock-index)) uses the lock index under the hood (one `ZSCAN` pass, the keyspace is never scanned):
   keys without the lock index entry (keys of older RQL versions) and other `rql:lock*` keys are not listed
@@ -2619,6 +2639,8 @@ rql.keys # or rql.keys(scan_size: 123)
 <sup>\[[back to top](#usage)\]</sup>
 
 - get list of locks with their info;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_attributes:`, see [Tracing](#tracing));
 - uses redis `SCAN` under the hod (one pass) or the [Lock Index](#lock-index) (one `ZSCAN` pass, the keyspace is never scanned:
   the enabled lock index), lock info is extracted in batches of `scan_size` locks (two round trips per batch);
 - accepts `scan_size:`/`Integer` option (`config['key_extraction_batch_size']` by default);
@@ -2660,6 +2682,8 @@ rql.locks_info # or rql.locks_info(scan_size: 123)
 <sup>\[[back to top](#usage)\]</sup>
 
 - get list of queues with their info;
+- can be traced (opt-in: `trace_info_queries: true` or `config['trace_info_queries']`; also accepts `tracer:`, `trace_sampling_enabled:`,
+  `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:`, `trace_attributes:`, see [Tracing](#tracing));
 - uses redis `SCAN` under the hod (one pass) or the [Lock Index](#lock-index) (one `ZSCAN` pass, the keyspace is never scanned:
   the enabled lock index), queue info is extracted in batches of `scan_size` queues (one round trip per batch);
 - accepts `scan_size:`/`Integer` option (`config['key_extraction_batch_size']` by default);
@@ -3954,7 +3978,9 @@ RQL traces:
   the ticks of the lock keeper are root spans linked to the hold spans (opt-in: `config['lock_keeper.trace_ticks']`);
 - the lock mutation operations (`#unlock`, `#unlock_read`, `#clear_locks`, `#clear_locks_of*`, `#clear_current_locks`, `#extend_lock_ttl`,
   `#clear_dead_requests`, `#reindex_locks`): one span per operation;
-- lock info queries (`#lock_info`, `#locks`, `#keys`, etc) and the swarm are not traced;
+- (opt-in: `config['trace_info_queries']` or `trace_info_queries: true` per call, `false` by default) the info queries (`#locked?`,
+  `#queued?`, `#lock_info`, `#queue_info`, `#locks`, `#locks_info`, `#queues`, `#queues_info`, `#keys`): one span per query;
+- the swarm (its info methods too: `#swarm_info`, `#zombie_locks`, etc) is not traced;
 
 Tracing can be **sampled** like logging and instrumentation: the sampling decision is made once per RQL operation (all spans of the
 operation or nothing). See [Tracing Configuration](#tracing-configuration) section for details.
@@ -4023,7 +4049,7 @@ rql.lock('my_lock', ttl: 5_000) { do_something }
   keeps its message as is, and the messages of the RQL errors contain the lock keys (the errors of a `timed` block: your `meta` too);
   filter them on your side (a span processor, the OpenTelemetry Collector) if they should not leave your application;
 - your custom attributes (`trace_attributes: { 'app.request_id' => '...' }`, String keys) are added to the root span of each RQL operation
-  (`redis_queued_locks.lock`, `redis_queued_locks.lock_series`, the span of a lock mutation operation), not to its children;
+  (`redis_queued_locks.lock`, `redis_queued_locks.lock_series`, the span of a lock mutation operation or of an info query), not to its children;
   a Hash with other keys (Symbols would overwrite the RQL attributes) raises `RedisQueuedLocks::ArgumentError` (with or without tracing);
 - (`config['lock_keeper.trace_ticks'] = true`) a lock keeper tick that extends the locks of traced blocks of code is a root span
   (`redis_queued_locks.lock_keeper.tick`, one per tracer of these blocks) linked to their hold spans: one tick extends the locks of many
@@ -4064,6 +4090,12 @@ config['tracer'] = RedisQueuedLocks::Tracing::OpenTelemetry
 config['trace_lock_try'] = false
 
 # (default: false)
+# - traces the info queries (`#locked?`, `#queued?`, `#lock_info`, `#queue_info`, `#locks`, `#locks_info`, `#queues`,
+#   `#queues_info`, `#keys`): one span per query;
+# - disabled by default: no spans and no sampling decisions of these methods (`trace_sample_this: true` does not enable them);
+config['trace_info_queries'] = false
+
+# (default: false)
 # - enables <trace sampling>: only the configured percent of RQL cases will be traced;
 # - disabled by default;
 # - works in tandem with <config['trace_sampling_percent']> and <config['trace_sampler']> configs;
@@ -4100,9 +4132,10 @@ config['lock_keeper.trace_ticks'] = false
 ```
 
 Each tracing option has its per-call keyword in the traced methods: `tracer:`, `trace_lock_try:` (`#lock`, `#lock!`, `#lock_series`,
-`#lock_series!`), `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` (trace this invocation
+`#lock_series!`), `trace_info_queries:` (the info queries only), `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` (trace this invocation
 despite the enabled trace sampling), `trace_lock_names:` (the methods with lock keys in the span attributes: `#lock`, `#lock!`,
-`#lock_series`, `#lock_series!`, `#unlock`, `#unlock_read`, `#extend_lock_ttl`); `trace_attributes:` (the custom attributes of the
+`#lock_series`, `#lock_series!`, `#unlock`, `#unlock_read`, `#extend_lock_ttl`, `#locked?`, `#queued?`, `#lock_info`, `#queue_info`);
+`trace_attributes:` (the custom attributes of the
 root span of the invocation) has no config default (`nil`, like `instrument:`); `config['lock_keeper.trace_ticks']` (the lock keeper
 of the client) and `config['trace_lock_key_digest_length']` (one digest of a lock in all operations) are client-wide.
 
@@ -4141,8 +4174,8 @@ rql.config['trace_sampler'] # => RedisQueuedLocks::Tracing::OpenTelemetry::Paren
 rql.config['trace_lock_names'] # => :digest
 ```
 
-- the options (Symbol or String keys): `trace_lock_try`, `trace_sampling_enabled`, `trace_sampling_percent`, `trace_sampler`,
-  `trace_lock_names`, `trace_lock_key_digest_length`, `lock_keeper.trace_ticks` (see [Tracing Configuration](#tracing-configuration)),
+- the options (Symbol or String keys): `trace_lock_try`, `trace_info_queries`, `trace_sampling_enabled`, `trace_sampling_percent`,
+  `trace_sampler`, `trace_lock_names`, `trace_lock_key_digest_length`, `lock_keeper.trace_ticks` (see [Tracing Configuration](#tracing-configuration)),
   `enabled` (`false`: the instrumentation is not installed);
 - the options are validated like the config values: an unknown option or an invalid value fails the installation
   (`RedisQueuedLocks::ArgumentError`, reported by the SDK to `OpenTelemetry.handle_error`, nothing is changed);
@@ -4216,6 +4249,17 @@ follow `trace_lock_names` (the keys, their digests or nothing); the root span of
 - `redis_queued_locks.extend_lock_ttl` (`#extend_lock_ttl`): `lock_key`, `rw_mode`, `all_read_locks`, `ext_ttl`; final attributes: `extended_locks_count`;
 - `redis_queued_locks.clear_dead_requests` (`#clear_dead_requests`): `dead_ttl`; final attributes: `prc_queue_cnt`;
 - `redis_queued_locks.reindex_locks` (`#reindex_locks`): final attributes: `idx_key_cnt`;
+
+**Info queries** (`trace_info_queries`, `false` by default): one span per query, no events (the info queries have no logs and no
+instrumentation events), the final attributes are absent when the query fails with an exception:
+
+- `redis_queued_locks.is_locked` (`#locked?`): `lock_key`; final attributes: `locked`;
+- `redis_queued_locks.is_queued` (`#queued?`): `lock_key`, `lock_key_queue`; final attributes: `queued`;
+- `redis_queued_locks.lock_info` (`#lock_info`): `lock_key`; final attributes: `found`, `rw_mode` (the mode of the found lock);
+- `redis_queued_locks.queue_info` (`#queue_info`): `lock_key`, `lock_key_queue`; final attributes: `found`, `req_cnt` (write and read lock requests);
+- `redis_queued_locks.locks` (`#locks`, `#locks_info`): `scan_size`, `with_info`, `lock_index_enabled`; final attributes: `lock_cnt`;
+- `redis_queued_locks.queues` (`#queues`, `#queues_info`): `scan_size`, `with_info`, `lock_index_enabled`; final attributes: `queue_cnt`;
+- `redis_queued_locks.keys` (`#keys`): `scan_size`, `lock_index_enabled`; final attributes: `key_cnt`;
 
 **Lock keeper ticks** (`config['lock_keeper.trace_ticks'] = true`, the blocks of code with `auto_extend: true`):
 

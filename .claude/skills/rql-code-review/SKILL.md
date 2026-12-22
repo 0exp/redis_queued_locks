@@ -317,8 +317,9 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   (`acquirer.md#9`).
 - Observability coverage (`logic.md#16`): a new or changed logic that creates/changes/deletes keys without logs and
   instrumentation, a mutation event/log that times an internal part instead of the whole root operation, a mutation
-  payload without `instrument`, a `Client` mutation method without the observability keywords, or instrumented lock
-  info queries are findings; the swarm elements are known debt.
+  payload without `instrument`, a `Client` mutation method without the observability keywords, or logged/instrumented lock
+  info queries are findings; so are info query spans that ignore `trace_info_queries` (disabled: no span, no sampling decision) or
+  carry the lock data instead of a summary; the swarm elements are known debt.
 - Visitor shape: `class << self`, method name = event name (`__` between phase and detail), same name in the
   Log and Instr visitors, first line `return unless log_sampled` (`&& log_lock_try` for `TryToLock` steps), one
   `logger.debug do ... end rescue nil` with `"[redis_queued_locks.<event>] "` and `key => 'value'` pairs, or

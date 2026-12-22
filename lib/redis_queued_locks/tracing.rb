@@ -1,7 +1,8 @@
 # frozen_string_literal: true
 
 # Tracing of the RQL logic: spans of the lock acquirement (`lock`, `lock_series`), the lock auto
-# extension and the lock mutation operations (see README "Tracing").
+# extension, the lock mutation operations and (opt-in: `trace_info_queries`) the info queries (see
+# README "Tracing").
 #
 # The tracer is a duck-typed port (like the logger and the instrumenter): any object with
 # - `start_span(name, attributes)`: starts a span as the current one (its children and the

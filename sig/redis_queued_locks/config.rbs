@@ -61,6 +61,7 @@ module RedisQueuedLocks
           | ("instr_sampler") -> RedisQueuedLocks::Instrument::samplerObj
           | ("tracer") -> RedisQueuedLocks::tracerObj
           | ("trace_lock_try") -> bool
+          | ("trace_info_queries") -> bool
           | ("trace_sampling_enabled") -> bool
           | ("trace_sampling_percent") -> Integer
           | ("trace_sampler") -> RedisQueuedLocks::Tracing::samplerObj

@@ -6278,6 +6278,267 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
     end
 
+    describe 'info queries (trace_info_queries)' do
+      let(:counting_sampler_class) do
+        Class.new do
+          attr_reader :calls
+
+          def initialize(result)
+            @result = result
+            @calls = 0
+          end
+
+          def sampling_happened?(_percent)
+            @calls += 1
+            @result
+          end
+        end
+      end
+      # NOTE: every info query of the client with the given tracing options
+      let(:invoke_all) do
+        lambda do |client, lock_name, **options|
+          [
+            client.locked?(lock_name, **options),
+            client.queued?(lock_name, **options),
+            client.lock_info(lock_name, **options),
+            client.queue_info(lock_name, **options),
+            client.locks(**options),
+            client.locks_info(**options),
+            client.queues(**options),
+            client.queues_info(**options),
+            client.keys(**options)
+          ]
+        end
+      end
+      let(:query_spans) do
+        %w[is_locked is_queued lock_info queue_info locks locks queues queues keys]
+          .map { |query| ["redis_queued_locks.#{query}", nil] }
+      end
+
+      specify 'disabled by default: no spans and no sampling decisions' do
+        tracer = test_tracer_class.new
+        sampler = counting_sampler_class.new(true)
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = tracer
+          config['trace_sampling_enabled'] = true
+          config['trace_sampler'] = sampler
+        end
+
+        expect(client.config['trace_info_queries']).to eq(false)
+        invoke_all.call(client, 'trace.info')
+        invoke_all.call(client, 'trace.info', trace_sample_this: true)
+        expect(tracer.spans).to be_empty
+        expect(sampler.calls).to eq(0)
+      end
+
+      specify 'config and per-call option: one span per query, the same results' do
+        tracer = test_tracer_class.new
+        client = RedisQueuedLocks::Client.new(redis) { |config| config['tracer'] = tracer }
+        traced_client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = tracer
+          config['trace_info_queries'] = true
+        end
+
+        invoke_all.call(traced_client, 'trace.info')
+        expect(tracer.tree).to eq(query_spans)
+
+        # NOTE: the option of the call wins (both ways)
+        invoke_all.call(traced_client, 'trace.info', trace_info_queries: false)
+        expect(tracer.spans.size).to eq(query_spans.size)
+        invoke_all.call(client, 'trace.info', trace_info_queries: true)
+        expect(tracer.tree).to eq(query_spans * 2)
+        expect(tracer.spans).to all(include(finished: true, error: nil, events: []))
+        expect(tracer.lifo_violations).to eq(0)
+
+        # NOTE: tracing does not change the results
+        client.lock('trace.info', ttl: 10_000, meta: { 'a' => 'b' }, trace_sampling_enabled: true)
+        volatile = %w[rem_ttl]
+        expect(client.lock_info('trace.info', trace_info_queries: true).except(*volatile))
+          .to eq(client.lock_info('trace.info').except(*volatile))
+        expect(client.locked?('trace.info', trace_info_queries: true)).to eq(true)
+        expect(client.queued?('trace.info', trace_info_queries: true)).to eq(false)
+        expect(client.locks(trace_info_queries: true)).to eq(client.locks)
+        expect(client.keys(trace_info_queries: true)).to eq(client.keys)
+      end
+
+      specify 'attributes: the request data, the summary of the result' do
+        tracer = test_tracer_class.new
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['trace_info_queries'] = true
+          config['key_extraction_batch_size'] = 7
+        end
+        lock_index_enabled = client.config['lock_index_enabled']
+        lock_key = 'rql:lock:trace.info'
+        lock_key_queue = 'rql:lock_queue:trace.info'
+        attributes_of = lambda do |name, index = 0|
+          tracer.span("redis_queued_locks.#{name}", index)
+            .values_at(:attributes, :finish_attributes)
+        end
+
+        # NOTE: nothing is found
+        invoke_all.call(client, 'trace.info', tracer:)
+        expect(attributes_of.call('is_locked')).to eq([{ lock_key: }, { locked: false }])
+        expect(attributes_of.call('is_queued'))
+          .to eq([{ lock_key:, lock_key_queue: }, { queued: false }])
+        expect(attributes_of.call('lock_info'))
+          .to eq([{ lock_key: }, { found: false, rw_mode: nil }])
+        expect(attributes_of.call('queue_info'))
+          .to eq([{ lock_key:, lock_key_queue: }, { found: false, req_cnt: 0 }])
+
+        # NOTE: a read lock, one write lock request and one read lock request
+        client.lock('trace.info', ttl: 10_000, rw_mode: :read)
+        redis.call('ZADD', lock_key_queue, Time.now.to_f, 'rql:acq:1/2/3/4/writer')
+        read_lock_key_queue = 'rql:lock_read_queue:trace.info'
+        redis.call('ZADD', read_lock_key_queue, Time.now.to_f, 'rql:acq:1/2/3/4/reader')
+        client.reindex_locks if lock_index_enabled
+        tracer.spans.clear
+        invoke_all.call(
+          client, 'trace.info', tracer:, trace_attributes: { 'app.id' => '1' }
+        )
+
+        custom = { 'app.id' => '1' }
+        list = { scan_size: 7, lock_index_enabled:, **custom }
+        expect(attributes_of.call('is_locked')).to eq([{ lock_key:, **custom }, { locked: true }])
+        expect(attributes_of.call('is_queued'))
+          .to eq([{ lock_key:, lock_key_queue:, **custom }, { queued: true }])
+        expect(attributes_of.call('lock_info'))
+          .to eq([{ lock_key:, **custom }, { found: true, rw_mode: 'read' }])
+        expect(attributes_of.call('queue_info'))
+          .to eq([{ lock_key:, lock_key_queue:, **custom }, { found: true, req_cnt: 2 }])
+        expect(attributes_of.call('locks')).to eq([{ with_info: false, **list }, { lock_cnt: 1 }])
+        expect(attributes_of.call('locks', 1)).to eq([{ with_info: true, **list }, { lock_cnt: 1 }])
+        expect(attributes_of.call('queues')).to eq([{ with_info: false, **list }, { queue_cnt: 2 }])
+        expect(attributes_of.call('queues', 1))
+          .to eq([{ with_info: true, **list }, { queue_cnt: 2 }])
+        expect(attributes_of.call('keys')).to eq([list, { key_cnt: client.keys(tracer:).size }])
+      end
+
+      specify 'sampling, lock names, argument validation' do
+        tracer = test_tracer_class.new
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = tracer
+          config['trace_info_queries'] = true
+          config['trace_sampling_enabled'] = true
+          config['trace_lock_key_digest_length'] = 8
+        end
+
+        # NOTE: one sampling decision per query
+        sampler = counting_sampler_class.new(false)
+        invoke_all.call(client, 'trace.info', trace_sampler: sampler)
+        expect(tracer.spans).to be_empty
+        expect(sampler.calls).to eq(query_spans.size)
+        invoke_all.call(client, 'trace.info', trace_sampler: sampler, trace_sample_this: true)
+        expect(tracer.tree).to eq(query_spans)
+        tracer.spans.clear
+
+        single_lock_queries = %i[locked? queued? lock_info queue_info]
+        single_lock_queries.each do |query|
+          client.public_send(
+            query, 'trace.info', trace_sample_this: true, trace_lock_names: :digest
+          )
+          client.public_send(
+            query, 'trace.info', trace_sample_this: true, trace_lock_names: :hidden
+          )
+        end
+        digest = Digest::SHA256.hexdigest('rql:lock:trace.info')[0, 8]
+        queue_digest = Digest::SHA256.hexdigest('rql:lock_queue:trace.info')[0, 8]
+        expect(tracer.spans.map { |span| span[:attributes] }).to eq([
+          { lock_key: digest }, { lock_key: nil },
+          { lock_key: digest, lock_key_queue: queue_digest },
+          { lock_key: nil, lock_key_queue: nil },
+          { lock_key: digest }, { lock_key: nil },
+          { lock_key: digest, lock_key_queue: queue_digest },
+          { lock_key: nil, lock_key_queue: nil }
+        ])
+
+        # NOTE: validated always (the disabled tracing of the queries too)
+        unless RBS_RUNTIME_TEST
+          single_lock_queries.each do |query|
+            expect do
+              client.public_send(
+                query, 'trace.info', trace_info_queries: false, trace_lock_names: :none
+              )
+            end.to raise_error(RedisQueuedLocks::ArgumentError)
+            expect do
+              client.public_send(
+                query, 'trace.info', trace_info_queries: false, trace_attributes: { lock_key: '1' }
+              )
+            end.to raise_error(RedisQueuedLocks::ArgumentError)
+          end
+          %i[locks locks_info queues queues_info keys].each do |query|
+            expect do
+              client.public_send(
+                query, trace_info_queries: false, trace_attributes: { lock_key: '1' }
+              )
+            end.to raise_error(RedisQueuedLocks::ArgumentError)
+          end
+        end
+      end
+
+      specify 'a failed query: the error of the span, no final attributes' do
+        tracer = test_tracer_class.new
+        # NOTE: nothing listens on this port
+        broken_redis = RedisClient.config(port: 1, reconnect_attempts: 0).new_pool(size: 1)
+        client = RedisQueuedLocks::Client.new(broken_redis) do |config|
+          config['tracer'] = tracer
+          config['trace_info_queries'] = true
+        end
+
+        %i[locked? queued? lock_info queue_info].each do |query|
+          expect { client.public_send(query, 'trace.info') }
+            .to raise_error(RedisClient::CannotConnectError)
+        end
+        %i[locks locks_info queues queues_info keys].each do |query|
+          expect { client.public_send(query) }.to raise_error(RedisClient::CannotConnectError)
+        end
+        expect(tracer.tree).to eq(query_spans)
+        expect(tracer.spans).to all(
+          include(finished: true, finish_attributes: {}, error: be_a(RedisClient::CannotConnectError))
+        )
+      end
+
+      specify 'a broken tracer never breaks the queries' do
+        broken_start_tracer = Class.new do
+          def start_span(_name, _attributes) = raise(StandardError, 'broken start_span')
+          def start_root_span(_name, _attributes, _links) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, _error) = nil
+        end.new
+        broken_finish_tracer = Class.new do
+          def start_span(_name, _attributes) = Object.new
+          def start_root_span(_name, _attributes, _links) = nil
+          def add_event(_span, _name, _attributes) = nil
+          def finish_span(_span, _attributes, _error) = raise(StandardError, 'broken finish_span')
+        end.new
+        client = RedisQueuedLocks::Client.new(redis)
+        client.lock('trace.info', ttl: 10_000)
+
+        [broken_start_tracer, broken_finish_tracer].each do |tracer|
+          results = invoke_all.call(client, 'trace.info', tracer:, trace_info_queries: true)
+          expect(results.values_at(0, 1, 3)).to eq([true, false, nil])
+          expect(results[2]).to include('lock_key' => 'rql:lock:trace.info')
+          expect(results[4]).to eq(Set['rql:lock:trace.info'])
+        end
+      end
+
+      specify 'the details of the acquirement timeout error are not traced as info queries' do
+        tracer = test_tracer_class.new
+        client = RedisQueuedLocks::Client.new(redis) do |config|
+          config['tracer'] = tracer
+          config['trace_info_queries'] = true
+        end
+        client.lock('trace.info', ttl: 10_000, identity: 'another')
+
+        expect do
+          client.lock!(
+            'trace.info', timeout: 1, retry_count: nil, detailed_acq_timeout_error: true
+          )
+        end.to raise_error(RedisQueuedLocks::LockAcquirementTimeoutError, /<Lock Data> => \{/)
+        expect(tracer.spans.map { |span| span[:name] })
+          .not_to include('redis_queued_locks.lock_info', 'redis_queued_locks.queue_info')
+      end
+    end
+
     specify 'config: the tracer and trace sampler interfaces, the trace sampling settings' do
       valid = lambda do |key, value|
         expect { RedisQueuedLocks::Client.new(redis) { |config| config[key] = value } }
@@ -6300,6 +6561,8 @@ RSpec.shared_examples 'redis_queued_locks' do
         invalid.call('trace_sampling_percent', '15')
         invalid.call('trace_sampling_enabled', nil)
         invalid.call('trace_lock_try', 1)
+        valid.call('trace_info_queries', true)
+        invalid.call('trace_info_queries', nil)
         valid.call('trace_lock_names', :plain)
         valid.call('trace_lock_names', :digest)
         valid.call('trace_lock_names', :hidden)
@@ -6649,6 +6912,7 @@ RSpec.shared_examples 'redis_queued_locks' do
           configure.call({
             trace_lock_names: :digest,
             trace_lock_key_digest_length: 8,
+            trace_info_queries: true,
             'lock_keeper.trace_ticks' => true
           })
           expect(instrumentation.installed?).to eq(true)
@@ -6657,6 +6921,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             'trace_sampler' => RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler,
             'trace_lock_names' => :digest,
             'trace_lock_key_digest_length' => 8,
+            'trace_info_queries' => true,
             'lock_keeper.trace_ticks' => true
           })
           client = RedisQueuedLocks::Client.new(redis)

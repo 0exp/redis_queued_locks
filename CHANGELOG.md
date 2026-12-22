@@ -11,6 +11,7 @@
   - `trace_attributes:` option of the traced methods: your custom attributes of the root span of the operation;
   - `config['trace_lock_names']` / `trace_lock_names:`: lock keys in the span attributes as is (`:plain`), as digests (`:digest`) or none (`:hidden`);
   - `config['trace_lock_key_digest_length']`: the length of the lock key digests (client-wide, 16 by default);
+  - `config['trace_info_queries']` / `trace_info_queries:`: optional spans of the info queries (`#lock_info`, `#locks`, `#keys`, etc; disabled by default);
   - `config['lock_keeper.trace_ticks']`: the lock keeper ticks as root spans linked to the hold spans of the extended locks (opt-in);
 - **[Claude instructions]** the observability rules cover tracing (trace visitors, one span per mutation operation, the sampling decision once per operation);
   the Steep pitfall of type annotations inside the line range of an `ensure`;

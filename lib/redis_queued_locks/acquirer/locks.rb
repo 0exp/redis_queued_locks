@@ -2,9 +2,12 @@
 
 # @api private
 # @since 1.0.0
-# @version 1.20.0
+# @version 2.2.0
 # rubocop:disable Metrics/ModuleLength
 module RedisQueuedLocks::Acquirer::Locks
+  # @since 2.2.0
+  extend RedisQueuedLocks::Utilities
+
   # The number of replies of one lock in the lock state pipeline of a batch of locks
   # (`extract_locks_info`): HGETALL (write lock), PTTL (write lock), ZRANGE (readers registry).
   #
@@ -21,12 +24,41 @@ module RedisQueuedLocks::Acquirer::Locks
     # @option with_info [Boolean]
     # @option lock_index_enabled [Boolean]
     #   Find locks via the lock index (`index_locks`) instead of the keyspace SCAN (`scan_locks`).
+    # @option tracer [#start_span,#start_root_span,#add_event,#finish_span]
+    #   - the tracer of the span of the query (`redis_queued_locks.locks`, see
+    #     `RedisQueuedLocks::Tracing`);
+    # @option trace_info_queries [Boolean]
+    #   - the info queries are traced (`false`: no span, no sampling decision);
+    # @option trace_sampling_enabled [Boolean]
+    #   - enables <trace sampling>: only the configured percent of RQL cases will be traced;
+    # @option trace_sampling_percent [Integer]
+    #   - the percent of cases that should be traced;
+    # @option trace_sampler [#sampling_happened?,Module<RedisQueuedLocks::Tracing::Sampler>]
+    #   - the sampler that decides should be RQL case traced or not;
+    # @option trace_sample_this [Boolean]
+    #   - marks the method that everything should be traced despite the enabled trace sampling
+    #     (the traced info queries only: `trace_info_queries`);
+    # @option trace_attributes [Hash<String,Any>,NilClass]
+    #   - custom attributes of the span of the query (String keys);
     # @return [Set<String>,Set<Hash<Symbol,Any>>]
     #
     # @api private
     # @since 1.0.0
-    # @version 1.21.0
-    def locks(redis_client, scan_size:, with_info:, lock_index_enabled:)
+    # @version 2.2.0
+    # rubocop:disable Metrics/MethodLength
+    def locks(
+      redis_client,
+      scan_size:,
+      with_info:,
+      lock_index_enabled:,
+      tracer:,
+      trace_info_queries:,
+      trace_sampling_enabled:,
+      trace_sampling_percent:,
+      trace_sampler:,
+      trace_sample_this:,
+      trace_attributes:
+    )
       # NOTE: (arguments) the same range as the config key: zero/negative sizes fail SCAN/ZSCAN
       #   (`COUNT 0`) and the batching (`each_slice(0)`);
       if !scan_size.is_a?(::Integer) || scan_size <= 0
@@ -36,14 +68,68 @@ module RedisQueuedLocks::Acquirer::Locks
         )
       end
 
+      # NOTE: (tracing) the custom attributes have String keys (the attributes of RQL: Symbols)
+      RedisQueuedLocks::Tracing.validate_attributes!(trace_attributes)
+
+      # NOTE: (tracing) opt-in (`trace_info_queries`): no sampling decision when it is disabled
+      trace_sampled = trace_info_queries && RedisQueuedLocks::Tracing.should_trace?(
+        tracer, trace_sampling_enabled, trace_sample_this, trace_sampling_percent, trace_sampler
+      )
+      unless trace_sampled
+        return fully_locks(redis_client, scan_size, with_info, lock_index_enabled)
+      end
+
+      # NOTE: (tracing) the span of the whole query: started before the work, finished after the
+      #   work (with the error that leaves it);
+      trace_span = run_non_critical do
+        attributes = {
+          scan_size:, with_info:, lock_index_enabled:
+        } #: Hash[Symbol | String, untyped]
+        attributes.merge!(trace_attributes) if trace_attributes
+        tracer.start_span('redis_queued_locks.locks', attributes)
+      end
+      # @type var trace_error: ::Exception?
+      trace_error = nil
+      # @type var lock_list: RedisQueuedLocks::Acquirer::Locks::locks
+      begin
+        lock_list = fully_locks(redis_client, scan_size, with_info, lock_index_enabled)
+      rescue ::StandardError, ::Timeout::ExitException => error
+        trace_error = error
+        raise
+      ensure
+        run_non_critical do
+          finish_attributes =
+            if lock_list
+              { lock_cnt: lock_list.size }
+            else
+              RedisQueuedLocks::Tracing::NO_ATTRIBUTES
+            end
+          tracer.finish_span(trace_span, finish_attributes, trace_error)
+        end if trace_span
+      end
+      lock_list
+    end
+    # rubocop:enable Metrics/MethodLength
+
+    private
+
+    # The work of `locks` (the arguments are valid).
+    #
+    # @param redis_client [RedisClient]
+    # @param scan_size [Integer]
+    # @param with_info [Boolean]
+    # @param lock_index_enabled [Boolean]
+    # @return [Set<String>,Set<Hash<Symbol,Any>>]
+    #
+    # @api private
+    # @since 2.2.0
+    def fully_locks(redis_client, scan_size, with_info, lock_index_enabled)
       redis_client.with do |rconn|
         lock_keys =
           lock_index_enabled ? index_locks(rconn, scan_size) : scan_locks(rconn, scan_size)
         with_info ? extract_locks_info(rconn, lock_keys, scan_size) : lock_keys
       end
     end
-
-    private
 
     # Write locks and read locks in one SCAN pass (the disabled lock index).
     #
