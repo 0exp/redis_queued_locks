@@ -1,7 +1,19 @@
 # NOTE: the subset of the OpenTelemetry API (`opentelemetry-api` gem) used by
-#   `RedisQueuedLocks::Tracing::OpenTelemetry` (not a dependency of RQL);
+#   `RedisQueuedLocks::Tracing::OpenTelemetry` (not a dependency of RQL) and the instrumentation
+#   registry of the SDK used by `RedisQueuedLocks::Tracing::OpenTelemetry::Instrumentation`
+#   (`OpenTelemetry::Instrumentation`: the `opentelemetry-registry` gem of the SDK; the
+#   `opentelemetry-instrumentation-base` gem of SDK 1.0.x); both are checked against the loaded gems
+#   by `spec/redis_queued_locks/opentelemetry_api_stub_spec.rb`;
 module OpenTelemetry
   def self.tracer_provider: () -> Trace::TracerProvider
+
+  module Instrumentation
+    def self.registry: () -> Registry
+
+    class Registry
+      def register: (untyped instrumentation) -> untyped
+    end
+  end
 
   class Context
     def self.attach: (Context context) -> untyped

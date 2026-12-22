@@ -4,6 +4,7 @@ require 'timeout'
 require 'redis-client'
 require 'securerandom'
 require 'logger'
+require 'digest'
 
 # @api public
 # @since 1.0.0

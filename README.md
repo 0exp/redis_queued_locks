@@ -111,6 +111,7 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
     - ["redis_queued_locks.reindex_locks"](#redis_queued_locksreindex_locks)
 - [Tracing](#tracing)
   - [Tracing Configuration](#tracing-configuration)
+  - [OpenTelemetry Instrumentation](#opentelemetry-instrumentation)
   - [Trace Spans](#trace-spans)
 - [Roadmap](#roadmap)
 - [Build and Develop](#build-and-develop)
@@ -128,8 +129,8 @@ Provides flexible invocation flow, parametrized limits (lock request ttl, lock t
 - Redis Protocol: `RESP3`;
 - gem `redis-client`: `~> 0.20`;
 - Ruby: `>= 4.0`;
-- (optional) gem `opentelemetry-api`: `~> 1.0` (`1.0.0` and any later `1.x`; CI tests the oldest `1.0.0` and a recent `1.x`;
-  required by your application for the [OpenTelemetry tracer](#tracing));
+- (optional) gem `opentelemetry-api`: `~> 1.0`;
+- (optional) gem `opentelemetry-sdk`: `~> 1.0`;
 
 ---
 
@@ -621,10 +622,15 @@ client = RedisQueuedLocks::Client.new(redis_client) do |config|
   # (default: :plain)
   # - the lock names in the span attributes (`lock_key`, `lock_keys`, `lock_key_queue`, `failed_lock_key`):
   #   - `:plain` - the lock keys as they are (`"rql:lock:my_lock"`);
-  #   - `:digest` - the first 16 hex characters of the SHA-256 digest of the lock key (the same lock gives the same digest,
-  #     the lock name does not leave your application);
+  #   - `:digest` - the first `config['trace_lock_key_digest_length']` hex characters of the SHA-256 digest of the lock key
+  #     (the same lock gives the same digest, the lock name does not leave your application);
   #   - `:hidden` - no lock keys (`nil` values: the OpenTelemetry tracer does not record them);
   config['trace_lock_names'] = :plain
+
+  # (default: 16)
+  # - the length of the lock key digest (`trace_lock_names: :digest`): the first N hex characters of the SHA-256 digest (1..64);
+  # - client-wide (no per-call option): one lock gives one digest in all traced operations of the client;
+  config['trace_lock_key_digest_length'] = 16
 end
 ```
 
@@ -4436,6 +4442,7 @@ Detalized event semantics and payload structure:
 <sup>\[[back to top](#table-of-contents)\]</sup>
 
 - [Tracing Configuration](#tracing-configuration)
+- [OpenTelemetry Instrumentation](#opentelemetry-instrumentation)
 - [Trace Spans](#trace-spans)
 
 A tracing layer is incapsulated in `tracer` object stored in [config](#configuration) (`RedisQueuedLocks::Client#config['tracer']`).
@@ -4463,6 +4470,8 @@ operation or nothing). See [Tracing Configuration](#tracing-configuration) secti
     Strings that are not valid UTF-8 (binary lock names) are recorded inspected;
   - the span of a lock keeper tick is a root span (a new trace) with the links to the hold spans of the extended locks;
   - an error that leaves the span is recorded as the `exception` event of the span with the error status;
+  - can be the default tracer of your clients via the OpenTelemetry SDK (`c.use 'RedisQueuedLocks::Tracing::OpenTelemetry'`,
+    see [OpenTelemetry Instrumentation](#opentelemetry-instrumentation));
 
 Your own tracer should provide the following methods:
 
@@ -4505,7 +4514,8 @@ rql.lock('my_lock', ttl: 5_000) { do_something }
   to follow the sampling decision of the current trace);
 - the successful lock auto extensions are not events: the hold span gets their number (`auto_extensions`);
 - lock names are recorded in the span attributes (lock keys) by default: they leave your application with the traces; `trace_lock_names: :digest`
-  records the digests of the lock keys (the same lock gives the same digest), `trace_lock_names: :hidden` records no lock keys
+  records the digests of the lock keys (the same lock gives the same digest; the digest length: client-wide
+  `config['trace_lock_key_digest_length']`, 16 by default), `trace_lock_names: :hidden` records no lock keys
   (`config['trace_lock_names']` or per call);
 - your custom attributes (`trace_attributes: { 'app.request_id' => '...' }`, String keys) are added to the root span of each RQL operation
   (`redis_queued_locks.lock`, `redis_queued_locks.lock_series`, the span of a lock mutation operation), not to its children;
@@ -4570,9 +4580,14 @@ config['trace_sampler'] = RedisQueuedLocks::Tracing::Sampler
 
 # (default: :plain)
 # - the lock names in the span attributes (`lock_key`, `lock_keys`, `lock_key_queue`, `failed_lock_key`):
-#   `:plain` (the lock keys), `:digest` (the first 16 hex characters of the SHA-256 digest of the lock key),
-#   `:hidden` (no lock keys);
+#   `:plain` (the lock keys), `:digest` (the first `config['trace_lock_key_digest_length']` hex characters of the SHA-256
+#   digest of the lock key), `:hidden` (no lock keys);
 config['trace_lock_names'] = :plain
+
+# (default: 16)
+# - the length of the lock key digest (`trace_lock_names: :digest`): 1..64 hex characters of the SHA-256 digest;
+# - client-wide (no per-call option): one lock gives one digest in all traced operations of the client;
+config['trace_lock_key_digest_length'] = 16
 
 # (default: false)
 # - the root spans of the lock keeper ticks linked to the hold spans of the extended locks (see "Semantics");
@@ -4583,13 +4598,54 @@ Each tracing option has its per-call keyword in the traced methods: `tracer:`, `
 `#lock_series!`), `trace_sampling_enabled:`, `trace_sampling_percent:`, `trace_sampler:`, `trace_sample_this:` (trace this invocation
 despite the enabled trace sampling), `trace_lock_names:` (the methods with lock keys in the span attributes: `#lock`, `#lock!`,
 `#lock_series`, `#lock_series!`, `#unlock`, `#unlock_read`, `#extend_lock_ttl`); `trace_attributes:` (the custom attributes of the
-root span of the invocation) has no config default (`nil`, like `instrument:`); `config['lock_keeper.trace_ticks']` is client-wide
-(the lock keeper of the client).
+root span of the invocation) has no config default (`nil`, like `instrument:`); `config['lock_keeper.trace_ticks']` (the lock keeper
+of the client) and `config['trace_lock_key_digest_length']` (one digest of a lock in all operations) are client-wide.
 
 ```ruby
 rql.lock('my_lock', trace_lock_names: :digest, trace_attributes: { 'app.request_id' => request_id }) { do_something }
 # => redis_queued_locks.lock: { "redis_queued_locks.lock_key" => "b342f241ea6ed293", "app.request_id" => "...", ... }
 ```
+
+---
+
+### OpenTelemetry Instrumentation
+
+<sup>\[[back to top](#tracing)\]</sup>
+
+RQL can be configured as an instrumentation of the OpenTelemetry SDK (`opentelemetry-sdk`): `c.use 'RedisQueuedLocks::Tracing::OpenTelemetry'`
+(or `c.use_all`) makes `RedisQueuedLocks::Tracing::OpenTelemetry` the default tracer of your clients with
+`RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler` as the default trace sampler, the options of the instrumentation are
+the defaults of the tracing config keys:
+
+```ruby
+require 'opentelemetry/sdk'
+require 'redis_queued_locks/tracing/open_telemetry/instrumentation' # (opt-in) after the SDK, before `configure`
+
+OpenTelemetry::SDK.configure do |c|
+  c.use 'RedisQueuedLocks::Tracing::OpenTelemetry', {
+    trace_lock_names: :digest, # (optional) any tracing config key: the default of your clients
+    trace_sampling_enabled: true,
+    trace_sampling_percent: 10
+  }
+  c.use 'OpenTelemetry::Instrumentation::Redis' # (optional) the spans of the Redis commands
+end
+
+rql = RedisQueuedLocks::Client.new(redis_client)
+rql.config['tracer'] # => RedisQueuedLocks::Tracing::OpenTelemetry
+rql.config['trace_sampler'] # => RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler
+rql.config['trace_lock_names'] # => :digest
+```
+
+- the options (Symbol or String keys): `trace_lock_try`, `trace_sampling_enabled`, `trace_sampling_percent`, `trace_sampler`,
+  `trace_lock_names`, `trace_lock_key_digest_length`, `lock_keeper.trace_ticks` (see [Tracing Configuration](#tracing-configuration)),
+  `enabled` (`false`: the instrumentation is not installed);
+- the options are validated like the config values: an unknown option or an invalid value fails the installation
+  (`RedisQueuedLocks::ArgumentError`, reported by the SDK to `OpenTelemetry.handle_error`, nothing is changed);
+- the defaults of the clients created after `OpenTelemetry::SDK.configure` (a client copies the config defaults when it is created):
+  create your clients after it; the config of a client wins (`RedisQueuedLocks::Client.new(redis_client) { |config| ... }`);
+- installed once per process (the next installations change nothing); the per-call keywords work as usual;
+- the file is not loaded by `require 'redis_queued_locks'`: it registers the instrumentation in the instrumentation registry of the SDK
+  (`LoadError` without the SDK); RQL has no dependency on the OpenTelemetry gems;
 
 ---
 
@@ -4749,9 +4805,10 @@ WORKERS=4 bundle exec rake rspec:parallel
 bundle exec rake "rspec:parallel[spec/redis_queued_locks_spec.rb]" # spec files/filters
 ```
 
-- Tests of the [OpenTelemetry tracer](#tracing) with the minimal supported `opentelemetry-api` (`1.0.0`, see [Requirements](#requirements)):
-  the bundle of `gemfiles/opentelemetry_api_min.gemfile` (the gems of `Gemfile` + the minimal API; rebuild its lockfile from `Gemfile.lock`
-  after a change of the dependencies: see the gemfile):
+- Tests of the [OpenTelemetry tracer](#tracing) and of its [SDK instrumentation](#opentelemetry-instrumentation) with the minimal supported
+  `opentelemetry-api` (`1.0.0`) and `opentelemetry-sdk` (`1.0.3`, see [Requirements](#requirements)): the bundle of
+  `gemfiles/opentelemetry_api_min.gemfile` (the gems of `Gemfile` + the minimal API; rebuild its lockfile from `Gemfile.lock` after a
+  change of the dependencies: see the gemfile):
 ```shell
 BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle install
 BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'

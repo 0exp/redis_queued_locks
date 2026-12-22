@@ -549,6 +549,7 @@ class RedisQueuedLocks::Client
       trace_sampler:,
       trace_sample_this:,
       trace_lock_names:,
+      trace_lock_key_digest_length: config['trace_lock_key_digest_length'],
       trace_attributes:,
       &block
     )
@@ -687,6 +688,7 @@ class RedisQueuedLocks::Client
       trace_sampler:,
       trace_sample_this:,
       trace_lock_names:,
+      trace_lock_key_digest_length: config['trace_lock_key_digest_length'],
       trace_attributes:,
       &block
     )
@@ -965,6 +967,7 @@ class RedisQueuedLocks::Client
       trace_sampler,
       trace_sample_this,
       trace_lock_names,
+      config['trace_lock_key_digest_length'],
       trace_attributes
     )
   end
@@ -1068,6 +1071,7 @@ class RedisQueuedLocks::Client
       trace_sampler,
       trace_sample_this,
       trace_lock_names,
+      config['trace_lock_key_digest_length'],
       trace_attributes
     )
   end
@@ -1293,6 +1297,7 @@ class RedisQueuedLocks::Client
       trace_sampler,
       trace_sample_this,
       trace_lock_names,
+      config['trace_lock_key_digest_length'],
       trace_attributes
     )
   end

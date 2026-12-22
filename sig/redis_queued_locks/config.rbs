@@ -65,6 +65,7 @@ module RedisQueuedLocks
           | ("trace_sampling_percent") -> Integer
           | ("trace_sampler") -> RedisQueuedLocks::Tracing::samplerObj
           | ("trace_lock_names") -> RedisQueuedLocks::traceLockNames
+          | ("trace_lock_key_digest_length") -> Integer
           | ("swarm.auto_swarm") -> bool
           | ("swarm.supervisor.liveness_probing_period") -> Integer
           | ("swarm.probe_hosts.enabled_for_swarm") -> bool

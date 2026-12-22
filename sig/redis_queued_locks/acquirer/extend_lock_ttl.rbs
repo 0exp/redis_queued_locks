@@ -34,6 +34,7 @@ module RedisQueuedLocks
         RQL::Tracing::samplerObj trace_sampler,
         bool trace_sample_this,
         RQL::traceLockNames trace_lock_names,
+        Integer trace_lock_key_digest_length,
         Hash[String, untyped]? trace_attributes
       ) -> extendResult
 

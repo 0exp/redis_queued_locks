@@ -37,10 +37,11 @@ jobs:
           restore-keys: rspec-durations-
       - name: Tests (RSpec)
         run: bundle exec rake rspec:parallel
-      # NOTE: (OpenTelemetry) the minimal supported `opentelemetry-api` (README "Requirements"): the specs of the
-      #   OpenTelemetry tracer and of its API stub (`sig/vendor/opentelemetry.rbs`) with the bundle of
-      #   `gemfiles/opentelemetry_api_min.gemfile` (its own frozen lockfile; the path of the main bundle: its gems
-      #   are reused, only the OpenTelemetry gems of this version are installed)
+      # NOTE: (OpenTelemetry) the minimal supported `opentelemetry-api` and `opentelemetry-sdk` (README "Requirements"):
+      #   the specs of the OpenTelemetry tracer, of its SDK instrumentation and of its API stub
+      #   (`sig/vendor/opentelemetry.rbs`) with the bundle of `gemfiles/opentelemetry_api_min.gemfile` (its own
+      #   frozen lockfile; the path of the main bundle: its gems are reused, only the OpenTelemetry gems of this
+      #   version are installed)
       - name: Tests (RSpec) (minimal opentelemetry-api)
         env:
           BUNDLE_GEMFILE: gemfiles/opentelemetry_api_min.gemfile

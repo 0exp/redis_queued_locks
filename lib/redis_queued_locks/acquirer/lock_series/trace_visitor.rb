@@ -76,6 +76,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
     #   acquirement (the result of the last attempt says nothing then).
     # @param failed_lock_name [String,NilClass] The lock that blocks the series.
     # @param trace_lock_names [Symbol] The lock key of the lock that blocks the series.
+    # @param trace_lock_key_digest_length [Integer] See `Tracing.lock_key_attribute`.
     # @param tries [Integer]
     # @param acq_time [Numeric,NilClass] In milliseconds.
     # @param hold_time [Numeric,NilClass] In milliseconds.
@@ -91,6 +92,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
       result,
       failed_lock_name,
       trace_lock_names,
+      trace_lock_key_digest_length,
       tries,
       acq_time,
       hold_time,
@@ -105,7 +107,9 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
         failed_lock_key: (
           if !acquired && failed_lock_name
             RedisQueuedLocks::Tracing.lock_key_attribute(
-              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name), trace_lock_names
+              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name),
+              trace_lock_names,
+              trace_lock_key_digest_length
             )
           end
         ),
@@ -181,12 +185,20 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
     #   lock that blocks the series are reported), `nil`: the attempt is interrupted (by the
     #   acquirement timeout: reported as `:interrupted`) or broken by the error.
     # @param trace_lock_names [Symbol] The lock key of the lock that blocks the series.
+    # @param trace_lock_key_digest_length [Integer] See `Tracing.lock_key_attribute`.
     # @param error [Exception,NilClass]
     # @return [void]
     #
     # @api private
     # @since 2.2.0
-    def finish_lock_series_try(tracer, span, attempt, trace_lock_names, error)
+    def finish_lock_series_try(
+      tracer,
+      span,
+      attempt,
+      trace_lock_names,
+      trace_lock_key_digest_length,
+      error
+    )
       return unless span
       failed_lock_name = attempt ? attempt[:lock_name] : nil
       result =
@@ -200,7 +212,9 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
         failed_lock_key: (
           if failed_lock_name
             RedisQueuedLocks::Tracing.lock_key_attribute(
-              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name), trace_lock_names
+              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name),
+              trace_lock_names,
+              trace_lock_key_digest_length
             )
           end
         )
@@ -230,6 +244,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
     # @param result [Symbol] The failure result of the attempt.
     # @param failed_lock_name [String,NilClass] The lock that blocks the series.
     # @param trace_lock_names [Symbol] The lock key of the lock that blocks the series.
+    # @param trace_lock_key_digest_length [Integer] See `Tracing.lock_key_attribute`.
     # @return [void]
     #
     # @api private
@@ -242,7 +257,8 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
       reentrant_retries,
       result,
       failed_lock_name,
-      trace_lock_names
+      trace_lock_names,
+      trace_lock_key_digest_length
     )
       return unless span
       tracer.add_event(span, 'lock_try_failed', {
@@ -252,7 +268,9 @@ module RedisQueuedLocks::Acquirer::LockSeries::TraceVisitor
         failed_lock_key: (
           if failed_lock_name
             RedisQueuedLocks::Tracing.lock_key_attribute(
-              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name), trace_lock_names
+              RedisQueuedLocks::Resource.prepare_lock_key(failed_lock_name),
+              trace_lock_names,
+              trace_lock_key_digest_length
             )
           end
         )

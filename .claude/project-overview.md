@@ -148,6 +148,53 @@ AcquireLock Step 0.1 / LockSeries Step 0.1              name -> Integer, range -
 - Details (encoding, liveness, cleanup, limitations, mixed versions): "Lock request priorities" below; the public
   description: README "Lock Request Prioritization".
 
+### Tracing in the architecture
+
+Tracing is the third observability port next to logging and instrumentation: the same sampling architecture (one
+decision per operation, passed down), the same visitor split for the lock acquirement core and the same inline style
+for the mutation operations. The decision travels as the span itself (`nil` = not traced): no extra flag, no allocation
+without a span. The path of a trace through the components:
+
+```
+OpenTelemetry::SDK.configure { c.use 'RedisQueuedLocks::Tracing::OpenTelemetry' }   (opt-in: tracing/open_telemetry/instrumentation.rb)
+  │                                                     Config defaults of new clients: tracer, trace_sampler, the given options
+  ▼
+Config (config.rb)                                      tracer, trace_lock_try, trace_sampling_*, trace_sampler, trace_lock_names,
+  │                                                     trace_lock_key_digest_length, lock_keeper.trace_ticks (validators:
+  │                                                     Tracing.valid_interface? / valid_sampler?)
+  ▼
+Client (14 traced methods)                              tracer:, trace_sampling_*:, trace_sample_this:, trace_lock_names:,
+  │                                                     trace_attributes: per call; trace_lock_key_digest_length client-wide
+  ▼
+Tracing.should_trace? (once per operation)              tracer + enabled + sample_this + percent + sampler -> trace_sampled
+  │                                                     (Tracing::Sampler / OpenTelemetry::ParentBasedSampler)
+  │
+  ├──▶ AcquireLock / LockSeries                         Step 0.1: validate_attributes!, validate_lock_names!; lock keys once:
+  │      TraceVisitor                                   Tracing.lock_key(s)_attribute; spans lock -> acquire -> try/dequeue,
+  │      TryToLock::TraceVisitor                        hold, release (LIFO finish in ensure); per-attempt facts are events
+  │      YieldExpire::TraceVisitor                      (dead_requests_dropped, lock_obstacle with trace_lock_try)
+  │
+  ├──▶ LockKeeper (Lease: tracer, trace_span)           events of the hold span from the keeper thread (failures, lost locks,
+  │      LockKeeper::TraceVisitor                       hold limits), auto_extensions counted; opt-in tick root spans linked
+  │                                                     to the hold spans (lock_keeper.trace_ticks)
+  │
+  ├──▶ mutation modules (ReleaseLock, ..., ReindexLocks)  one inline span per operation named after its event, around fully_*
+  │
+  └──▶ tracer port (duck-typed)                         VoidTracer (default) | Tracing::OpenTelemetry (adapter: global provider,
+                                                        Context attach/detach, prefixed attributes, SpanHandle) | own tracer
+```
+
+- Invariants for any traced code: spans and events of the acquirement core and the keeper only through the
+  `TraceVisitor`s (`visitors.md#1`, `#15`); the sampling decision is never recomputed below the operation; children are
+  finished before their parents (the OpenTelemetry context is a LIFO); the error status only for an exception that leaves
+  RQL (a failure result is attributes); lock keys only through `Tracing.lock_key_attribute`/`lock_keys_attribute`
+  (`trace_lock_names`); custom attributes on the root span only; tracer calls never raise into the lock path (`rescue nil`,
+  `run_non_critical`); no OpenTelemetry `require` in `lib/` (the API of the application; the SDK instrumentation is an
+  opt-in file).
+- Not traced: lock info queries, the swarm (known debt), the argument validation of Step 0.
+- Details (port, sampling, the span tree, events, attributes, lock names, ticks, timing): "Tracing" below; the public
+  description: README "Tracing".
+
 ### Client → implementation map
 
 | Client method | Implementation |
@@ -591,8 +638,10 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   the RQL attributes).
 - Lock names (`config['trace_lock_names']` / `trace_lock_names:` of the methods whose spans carry lock keys: `lock`, `lock!`,
   `lock_series`, `lock_series!`, `unlock`, `unlock_read`, `extend_lock_ttl`): `:plain` (the keys), `:digest` (the first
-  `Tracing::LOCK_KEY_DIGEST_LENGTH` = 16 hex chars of the SHA-256 of the key, `digest` stdlib), `:hidden` (`nil`: dropped by the
-  adapter); `Tracing.lock_key_attribute`/`lock_keys_attribute` compute the traced keys once per operation and only when traced
+  `config['trace_lock_key_digest_length']` hex chars of the SHA-256 of the key, 16 by default, 1..64, `digest` stdlib; client-wide like
+  `lock_index_enabled`: read by `Client` and forwarded as an internal keyword/positional next to `trace_lock_names`, never a per-call
+  option: one key gives one digest in all operations of the client), `:hidden` (`nil`: dropped by the adapter);
+  `Tracing.lock_key_attribute`/`lock_keys_attribute(keys, trace_lock_names, trace_lock_key_digest_length)` compute the traced keys once per operation and only when traced
   (`trace_lock_key`/`trace_lock_keys` passed down to the attempt, the hold, the release and the lease: `Lease#trace_lock_key(index)`);
   `failed_lock_key` of the series goes through the same mode; `Tracing.validate_lock_names!` always (Step 0.1 / before the span).
 - Keeper ticks (`config['lock_keeper.trace_ticks']`, client-wide, `false` by default, read by `LockKeeper#load_settings`): a tick with
@@ -602,6 +651,18 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   (`finish_tick_spans` in an `ensure`); attributes `leases`, `locks`; final `extended_locks`/`lost_locks` (the lost reply of the
   scripts) or `error` (the class name of the pipeline error: an attribute, `finish_span` gets `nil`: the keeper retries). Disabled by
   default: each tick is a trace (a long block = many traces).
+- SDK instrumentation (`tracing/open_telemetry/instrumentation.rb`, opt-in: not required by `redis_queued_locks.rb`; the user
+  requires it after `opentelemetry/sdk`, before `OpenTelemetry::SDK.configure`; `LoadError` without the registry):
+  `Tracing::OpenTelemetry::Instrumentation` registers its class in `OpenTelemetry::Instrumentation.registry` (the
+  `opentelemetry-registry` gem of the SDK, `opentelemetry-instrumentation-base` in SDK 1.0.x; same protocol) under the name
+  `RedisQueuedLocks::Tracing::OpenTelemetry` (`c.use` / `c.use_all`); duck-typed registry protocol (`instance`, `name`,
+  `version`, `present?`, `compatible?`, `enabled?(config)`, `install(config)`, `installed?`, `config`), no
+  `OpenTelemetry::Instrumentation::Base` (not loaded by SDK 1.13). `install` validates the options (Symbol/String keys: the
+  tracing config keys of `OPTIONS` + `enabled`) with `Config.config_validators` before anything is set, then sets the `Config`
+  defaults (`Config.setting`): `tracer` = `Tracing::OpenTelemetry`, `trace_sampler` = `ParentBasedSampler` (unless given) and the
+  options; once per process; affects the clients created afterwards only (`Config#initialize` copies the defaults); an invalid
+  option raises `RedisQueuedLocks::ArgumentError`, which the registry reports to `OpenTelemetry.handle_error`. The SDK side
+  (`registry`, `Registry#register`) is in `sig/vendor/opentelemetry.rbs`; the minimal SDK (1.0.3) runs its spec in CI.
 - Not traced: lock info queries, the swarm (known debt, like its logs), the argument validation.
 - Timing: spans are finished in the thread of the lock, the acquirement span after the obtaining and the hold span before the release
   (inside the hold): a synchronous span processor exports in the critical section (README recommends `BatchSpanProcessor`); the time of
@@ -660,7 +721,7 @@ acquirer/host ids with `inspect` (strings of different encodings can not be conc
 | Identity | `uniq_identifier` (lambda → `Resource.calc_uniq_identity`) |
 | Logging | `logger` (VoidLogger), `log_lock_try`, `log_sampling_enabled`, `log_sampling_percent` (15), `log_sampler` |
 | Instrumentation | `instrumenter` (VoidNotifier), `instr_sampling_enabled`, `instr_sampling_percent` (15), `instr_sampler` |
-| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`), `trace_lock_names` (`:plain`, `:digest`, `:hidden`) |
+| Tracing | `tracer` (VoidTracer), `trace_lock_try` (false), `trace_sampling_enabled` (false), `trace_sampling_percent` (15), `trace_sampler` (`Tracing::Sampler`), `trace_lock_names` (`:plain`, `:digest`, `:hidden`), `trace_lock_key_digest_length` (16, client-wide) |
 | Errors | `detailed_acq_timeout_error` (false) |
 | Swarm | `swarm.auto_swarm` (false), `swarm.supervisor.liveness_probing_period` (2 s), `swarm.probe_hosts.*` (enabled, `probe_period` 2 s, `redis_config.*`), `swarm.flush_zombies.*` (enabled, `zombie_ttl` 15000 ms, scan sizes 500, `zombie_flush_period` 10, `redis_config.*`) |
 
@@ -679,13 +740,14 @@ lib/redis_queued_locks/
   lock_keeper.rb, lock_keeper/*    lock auto extension: keeper thread, leases, visitors
   swarm.rb, swarm/*                supervisor, swarm elements, zombie logic, redis client builder
   logging/, instrument/            void defaults, samplers, ActiveSupport adapter
-  tracing.rb, tracing/             tracer port: void tracer, samplers, OpenTelemetry adapter (span handle, parent-based sampler)
+  tracing.rb, tracing/             tracer port: void tracer, samplers, OpenTelemetry adapter (span handle, parent-based sampler,
+                                   opt-in SDK instrumentation: open_telemetry/instrumentation.rb)
   resource.rb                      keys and identities
   data.rb, errors.rb, utilities.rb, utilities/lock.rb, debugger/, version.rb
 sig/                               RBS mirror of lib/ + sig/vendor stubs (redis_client, active_support, semantic_logger, opentelemetry), manifest.yml (dependencies of the signatures)
 spec/                              redis_queued_locks_spec.rb (~10.5k lines, integration: shared examples run with both lock lookup modes), redis_queued_locks/config_spec.rb (Redis-free: `Config#[]` RBS table == `setting` registry), redis_queued_locks/opentelemetry_api_stub_spec.rb (Redis-free: `sig/vendor/opentelemetry.rbs` == the loaded `opentelemetry-api`), spec_helper.rb, setup_simplecov.rb, support/parallel_runner.rb (the `rake rspec:parallel` runner, not a spec)
 .github/workflows/                 tests, lint, typecheck-static, typecheck-runtime
-gemfiles/                          opentelemetry_api_min.gemfile + lockfile (the main `Gemfile` + the minimal supported `opentelemetry-api`: the OpenTelemetry specs in CI)
+gemfiles/                          opentelemetry_api_min.gemfile + lockfile (the main `Gemfile` + the minimal supported `opentelemetry-api` and SDK: the OpenTelemetry specs in CI)
 .claude/                           this overview, rules/*.md (path-scoped rules), settings.json (shared Claude Code settings: the ruby-lsp plugin of the `LSP` tool, rules/code-navigation.md), skills/rql-code-review (review of the changes), skills/rql-project-full-review (full audit of the repository, on request)
 bin/console, bin/setup             dev scripts
 Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
@@ -696,10 +758,10 @@ Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
 ## 5. Technology stack
 
 ### Runtime
-- Ruby >= 4.0; stdlib `timeout`, `securerandom`, `logger`, `monitor`; Thread, Fiber, Ractor, Monitor
+- Ruby >= 4.0; stdlib `timeout`, `securerandom`, `logger`, `monitor`, `digest` (`timeout`, `securerandom`, `logger`, `digest` and `redis-client` are required at the top of `lib/redis_queued_locks.rb`); Thread, Fiber, Ractor, Monitor
 - Redis server `>= 7`, `~> 8.x`, protocol RESP3 (README "Requirements"): WATCH/MULTI, EVAL (Lua), ZSET, HASH, PTTL/PEXPIRE (NX/GT: Redis >= 7), SCAN/ZSCAN
 - `redis-client ~> 0.20`
-- Optional, duck-typed: any `::Logger`-compatible logger; any `#notify(event, payload)` instrumenter (ActiveSupport adapter included; SemanticLogger has only an RBS stub); any tracer (`start_span`/`add_event`/`finish_span`; the OpenTelemetry adapter needs the `opentelemetry-api` gem of the application, not a dependency)
+- Optional, duck-typed: any `::Logger`-compatible logger; any `#notify(event, payload)` instrumenter (ActiveSupport adapter included; SemanticLogger has only an RBS stub); any tracer (`start_span`/`add_event`/`finish_span`; the OpenTelemetry adapter needs the `opentelemetry-api` gem of the application, its opt-in SDK instrumentation the `opentelemetry-sdk`, both `~> 1.0`, not dependencies)
 
 ### Test / development
 - RSpec 3.13: random order, no monkey patching, `expect` syntax, `Thread.abort_on_exception = true`
@@ -711,7 +773,7 @@ Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
   - `.rubocop.yml`: Ruby sources (general, rake, rspec presets; plugins rubocop-rspec, -performance, -rake, -thread_safety); several Metrics cops disabled
   - `.rubocop.rbs.yml`: RBS cops only (rbs preset, plugin rubocop-on-rbs, no project index): `RBS/*` on `sig/**/*.rbs` and `RBSInline/*` on inline annotations in `lib/**/*.rb`; Ruby cop departments are excluded explicitly because inline `# rubocop:enable` directives would re-enable them despite `DisabledByDefault`
 - rake, bundler, pry, pry-doc, reline, activesupport 8.1
-- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example); `gemfiles/opentelemetry_api_min.gemfile`: the same bundle with `opentelemetry-api` 1.0.0 (SDK 1.0.x), its own lockfile rebuilt from `Gemfile.lock` after a dependency change (the command is in the gemfile; CI installs it frozen)
+- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example); `gemfiles/opentelemetry_api_min.gemfile`: the same bundle with `opentelemetry-api` 1.0.0 (SDK 1.0.3: the minimal SDK of the instrumentation), its own lockfile rebuilt from `Gemfile.lock` after a dependency change (the command is in the gemfile; CI installs it frozen)
 - ruby-lsp 0.26 (`Gemfile`): the language server of the Claude Code `LSP` tool (the `ruby-lsp` plugin enabled in `.claude/settings.json`; usage rules: `.claude/rules/code-navigation.md`)
 
 ### Rake tasks
@@ -723,7 +785,7 @@ All workflows skip a push that changes only the gem documentation files (`paths-
 
 | Workflow | Command |
 |---|---|
-| tests | `bundle exec rake rspec:parallel` (with a Redis service; 4 workers on the 4-core runner; `tmp/rspec_parallel/durations.json` restored/saved with `actions/cache` (a new key per run, `restore-keys` prefix) to balance the workers; the worker logs are uploaded as an artifact on failure; `timeout-minutes: 15`: a hung example fails the job instead of holding the runner for the default 6 hours); then the OpenTelemetry tracer specs and the API stub check with the minimal `opentelemetry-api` (`BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile`, frozen, `BUNDLE_PATH` of the main bundle: the gems are reused; `bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'`) |
+| tests | `bundle exec rake rspec:parallel` (with a Redis service; 4 workers on the 4-core runner; `tmp/rspec_parallel/durations.json` restored/saved with `actions/cache` (a new key per run, `restore-keys` prefix) to balance the workers; the worker logs are uploaded as an artifact on failure; `timeout-minutes: 15`: a hung example fails the job instead of holding the runner for the default 6 hours); then the OpenTelemetry tracer specs (the SDK instrumentation included) and the API stub check with the minimal `opentelemetry-api` and SDK (`BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile`, frozen, `BUNDLE_PATH` of the main bundle: the gems are reused; `bundle exec rspec spec/redis_queued_locks/opentelemetry_api_stub_spec.rb spec/redis_queued_locks_spec.rb -e 'OpenTelemetry'`) |
 | lint | `bundle exec rake rubocop` (precompiled native gems: no `BUNDLE_FORCE_RUBY_PLATFORM`, a rubydex 0.4.1 source build on the runner flags constants as `@deprecated` and breaks `Lint/DeprecatedReference`) |
 | typecheck-static | `bundle exec rbs collection install && bundle exec rake steep:check -j 10` |
 | typecheck-runtime | `bundle exec rbs collection install && RBS_TEST_RAISE=true RUBYOPT='-rbundler/setup -rrbs/test/setup' RBS_TEST_OPT='-I sig' RBS_TEST_LOGLEVEL=error RBS_TEST_TARGET='RedisQueuedLocks::*' RBS_TEST_SKIP='::RedisQueuedLocks::Swarm::FlushZombies,::RedisQueuedLocks::Swarm::SwarmElement::Isolated,::RedisQueuedLocks::Swarm::RedisClientBuilder' bundle exec rake rspec:parallel` (blocking; parallel as tests: 4 workers, `tmp/rspec_parallel/durations-rbs.json` cached with its own `rspec-rbs-durations-` keys, the worker logs uploaded on failure; `RUBY_TCP_NO_FAST_FALLBACK=1` in the job env: no resolver threads per Redis connection (on a shared CPU they stretched the connection storm of the specs past its connect timeout and raced the closed resolution pipe, `Thread.abort_on_exception` turns either into a dead worker); serial until the runtime checks got cheaper (`Config#config_state` skip, 10 rounds of the sampling examples): the RBS hooks kept the workers on the CPU, and parallel workers on the runner (4 vCPU = 2 physical cores) starved the timing-sensitive examples: Redis connect timeouts with 4 workers, swarm flush waits with 2; Ractor-executed methods are skipped: `RBS_TEST_SKIP` + `%a{rbs:test:skip}` in `resource.rbs`/`utilities.rbs`; `Config#config_state` is skipped for speed (`config.rbs`, `type-checking.md#15`); gems come from the `bundler-cache` of `ruby/setup-ruby` as in the other jobs; `timeout-minutes: 20`) |

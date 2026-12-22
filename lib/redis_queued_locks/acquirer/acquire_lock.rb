@@ -216,6 +216,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock
     #   - the lock key in the span attributes: `:plain`, `:digest` or `:hidden`
     #     (see `RedisQueuedLocks::Tracing.lock_key_attribute`);
     #   - pre-configured in `config['trace_lock_names']`;
+    # @option trace_lock_key_digest_length [Integer]
+    #   - the length of the lock key digest (`trace_lock_names: :digest`);
+    #   - client-wide: `config['trace_lock_key_digest_length']` (one key gives one digest);
     # @option trace_attributes [Hash<String,Any>,NilClass]
     #   - custom attributes of the `redis_queued_locks.lock` span (String keys);
     # @yield A block of code that should be executed after the successfully acquired lock.
@@ -278,6 +281,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock
       trace_sampler:,
       trace_sample_this:,
       trace_lock_names:,
+      trace_lock_key_digest_length:,
       trace_attributes:,
       &block
     )
@@ -493,7 +497,11 @@ module RedisQueuedLocks::Acquirer::AcquireLock
       )
       # NOTE: (tracing) the lock key of the span attributes (`trace_lock_names`): computed once
       trace_lock_key =
-        RedisQueuedLocks::Tracing.lock_key_attribute(lock_key, trace_lock_names) if trace_sampled
+        if trace_sampled
+          RedisQueuedLocks::Tracing.lock_key_attribute(
+            lock_key, trace_lock_names, trace_lock_key_digest_length
+          )
+        end
 
       # Step X: intermediate result observer
       # NOTE: (steep) an inline assertion: Steep ignores the `@type var` annotations of a method

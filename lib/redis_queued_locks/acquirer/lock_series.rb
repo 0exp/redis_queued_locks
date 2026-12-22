@@ -148,6 +148,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #   See `AcquireLock.acquire_lock`.
     # @option trace_lock_names [Symbol]
     #   See `AcquireLock.acquire_lock` (the lock keys of the series).
+    # @option trace_lock_key_digest_length [Integer]
+    #   See `AcquireLock.acquire_lock`.
     # @option trace_attributes [Hash<String,Any>,NilClass]
     #   Custom attributes of the `redis_queued_locks.lock_series` span (String keys).
     # @yield A block of code that should be executed under all obtained locks.
@@ -213,6 +215,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
       trace_sampler:,
       trace_sample_this:,
       trace_lock_names:,
+      trace_lock_key_digest_length:,
       trace_attributes:,
       &block
     )
@@ -435,7 +438,11 @@ module RedisQueuedLocks::Acquirer::LockSeries
       )
       # NOTE: (tracing) the lock keys of the span attributes (`trace_lock_names`): computed once
       trace_lock_keys =
-        RedisQueuedLocks::Tracing.lock_keys_attribute(lock_keys, trace_lock_names) if trace_sampled
+        if trace_sampled
+          RedisQueuedLocks::Tracing.lock_keys_attribute(
+            lock_keys, trace_lock_names, trace_lock_key_digest_length
+          )
+        end
 
       # Step X: intermediate result observer
       acq_process = {
@@ -568,7 +575,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
                 raise
               ensure
                 TraceVisitor.finish_lock_series_try(
-                  tracer, try_span, try_result, trace_lock_names, try_error
+                  tracer, try_span, try_result, trace_lock_names, trace_lock_key_digest_length,
+                  try_error
                 )
               end
               acq_end_time = clock_gettime
@@ -628,7 +636,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
                 TraceVisitor.lock_try_failed(
                   tracer, acq_span, trace_lock_keys, acq_process[:tries],
                   acq_process[:reentrant_retries], attempt[:result], attempt[:lock_name],
-                  trace_lock_names
+                  trace_lock_names, trace_lock_key_digest_length
                 )
 
                 # Step 2.2: failed to acquire. anylize each case and act in accordance
@@ -971,8 +979,8 @@ module RedisQueuedLocks::Acquirer::LockSeries
         end
         TraceVisitor.finish_lock_series(
           tracer, lock_span, acq_process[:acquired], acq_process[:result],
-          acq_process[:failed_lock_name], trace_lock_names, acq_process[:tries],
-          acq_process[:acq_time], acq_process[:hold_time], trace_error
+          acq_process[:failed_lock_name], trace_lock_names, trace_lock_key_digest_length,
+          acq_process[:tries], acq_process[:acq_time], acq_process[:hold_time], trace_error
         )
       end
       # steep:ignore:end

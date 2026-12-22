@@ -6,7 +6,8 @@ require 'rbs'
 #   (sig/vendor/opentelemetry.rbs: Steep checks `RedisQueuedLocks::Tracing::OpenTelemetry` against
 #   it, the gem is not a dependency of RQL) matches the loaded `opentelemetry-api`: every class,
 #   module and method of the stub exists in the gem and accepts every call of the stub signature
-#   (positional arguments, keywords). CI checks it with the locked API (`Gemfile.lock`) and with the
+#   (positional arguments, keywords; the instrumentation registry of the stub: the loaded SDK,
+#   required by `spec_helper`). CI checks it with the locked API (`Gemfile.lock`) and with the
 #   minimal supported one (`gemfiles/opentelemetry_api_min.gemfile`, README "Requirements"); the
 #   return values are checked by the specs of the OpenTelemetry tracer (real calls through the SDK).
 RSpec.describe RedisQueuedLocks::Tracing::OpenTelemetry do
@@ -108,7 +109,9 @@ RSpec.describe RedisQueuedLocks::Tracing::OpenTelemetry do
         'OpenTelemetry::Trace::Tracer#start_root_span',
         'OpenTelemetry::Trace::Link#initialize',
         'OpenTelemetry::Trace::Span#record_exception',
-        'OpenTelemetry::Trace::Status.error'
+        'OpenTelemetry::Trace::Status.error',
+        'OpenTelemetry::Instrumentation.registry',
+        'OpenTelemetry::Instrumentation::Registry#register'
       )
       expect(result[:mismatches]).to eq([])
     end

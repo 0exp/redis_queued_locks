@@ -32,6 +32,7 @@ module RedisQueuedLocks
           Symbol? result,
           String? failed_lock_name,
           RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length,
           Integer tries,
           Numeric? acq_time,
           Numeric? hold_time,
@@ -70,6 +71,7 @@ module RedisQueuedLocks
           untyped? span,
           TryToLockSeries::attemptResult? attempt,
           RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length,
           ::Exception? error
         ) -> void
 
@@ -88,7 +90,8 @@ module RedisQueuedLocks
           Integer reentrant_retries,
           Symbol result,
           String? failed_lock_name,
-          RQL::traceLockNames trace_lock_names
+          RQL::traceLockNames trace_lock_names,
+          Integer trace_lock_key_digest_length
         ) -> void
 
         def self.reentrant_lock_is_changed: (

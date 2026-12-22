@@ -56,6 +56,9 @@ module RedisQueuedLocks::Acquirer::ReleaseReadLock
     # @param trace_lock_names [Symbol]
     #   - the lock keys in the span attributes: `:plain`, `:digest` or `:hidden`
     #     (see `RedisQueuedLocks::Tracing.lock_key_attribute`);
+    # @param trace_lock_key_digest_length [Integer]
+    #   - the length of the lock key digest (`trace_lock_names: :digest`), client-wide:
+    #     `config['trace_lock_key_digest_length']`;
     # @param trace_attributes [Hash<String,Any>,NilClass]
     #   - custom attributes of the span of the operation (String keys);
     # @return [Hash<Symbol,Boolean<Hash<Symbol,Numeric|String|Symbol>>]
@@ -94,6 +97,7 @@ module RedisQueuedLocks::Acquirer::ReleaseReadLock
       trace_sampler,
       trace_sample_this,
       trace_lock_names,
+      trace_lock_key_digest_length,
       trace_attributes
     )
       lock_key = RedisQueuedLocks::Resource.prepare_lock_key(lock_name)
@@ -111,7 +115,9 @@ module RedisQueuedLocks::Acquirer::ReleaseReadLock
       )
       trace_span = run_non_critical do
         attributes = {
-          lock_key: RedisQueuedLocks::Tracing.lock_key_attribute(lock_key, trace_lock_names),
+          lock_key: RedisQueuedLocks::Tracing.lock_key_attribute(
+            lock_key, trace_lock_names, trace_lock_key_digest_length
+          ),
           acq_id: acquirer_id
         } #: Hash[Symbol | String, untyped]
         attributes.merge!(trace_attributes) if trace_attributes

@@ -57,6 +57,7 @@ class RedisQueuedLocks::Config
   setting('trace_sampling_percent', 15)
   setting('trace_sampler', RedisQueuedLocks::Tracing::Sampler)
   setting('trace_lock_names', :plain) # NOTE: :plain, :digest or :hidden
+  setting('trace_lock_key_digest_length', 16) # NOTE: hex characters of the SHA-256 digest (1..64)
   setting('swarm.auto_swarm', false)
   setting('swarm.supervisor.liveness_probing_period', 2) # NOTE: in seconds
   setting('swarm.probe_hosts.enabled_for_swarm', true)
@@ -141,6 +142,7 @@ class RedisQueuedLocks::Config
   validate('trace_sampling_percent') { |val| val.is_a?(Integer) && val >= 0 && val <= 100 }
   validate('trace_sampler') { |val| RedisQueuedLocks::Tracing.valid_sampler?(val) }
   validate('trace_lock_names') { |val| val == :plain || val == :digest || val == :hidden }
+  validate('trace_lock_key_digest_length') { |val| val.is_a?(Integer) && val >= 1 && val <= 64 }
   validate('default_conflict_strategy') do |val|
     # rubocop:disable Layout/MultilineOperationIndentation
     val == :work_through ||

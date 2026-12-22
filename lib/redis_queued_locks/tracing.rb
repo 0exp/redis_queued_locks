@@ -24,7 +24,6 @@
 # @api public
 # @since 2.2.0
 module RedisQueuedLocks::Tracing
-  require 'digest'
   require_relative 'tracing/void_tracer'
   require_relative 'tracing/sampler'
   require_relative 'tracing/open_telemetry'
@@ -36,15 +35,6 @@ module RedisQueuedLocks::Tracing
   # @api private
   # @since 2.2.0
   NO_ATTRIBUTES = {}.freeze # steep:ignore
-
-  # The length of the lock key digest in the span attributes (`trace_lock_names: :digest`): the
-  # first hex characters of the SHA-256 digest of the lock key.
-  #
-  # @return [Integer]
-  #
-  # @api private
-  # @since 2.2.0
-  LOCK_KEY_DIGEST_LENGTH = 16
 
   class << self
     # The sampling decision of the operation (computed once per operation, like the log and the
@@ -74,21 +64,24 @@ module RedisQueuedLocks::Tracing
 
     # The value of a lock key (a lock key or a lock request queue key) in the span attributes:
     # - `:plain` - the key itself;
-    # - `:digest` - the first `LOCK_KEY_DIGEST_LENGTH` hex characters of the SHA-256 digest of the
-    #   key (`Digest::SHA256.hexdigest(lock_key)[0, 16]`): the same key gives the same digest, the
-    #   lock name does not leave your application;
+    # - `:digest` - the first `trace_lock_key_digest_length` hex characters of the SHA-256 digest
+    #   of the key (`Digest::SHA256.hexdigest(lock_key)[0, 16]` by default): the same key gives the
+    #   same digest, the lock name does not leave your application;
     # - `:hidden` - `nil` (the OpenTelemetry tracer drops the attribute);
     #
     # @param lock_key [String]
     # @param trace_lock_names [Symbol] `:plain`, `:digest` or `:hidden`.
+    # @param trace_lock_key_digest_length [Integer]
+    #   The length of the digest (`config['trace_lock_key_digest_length']`: client-wide, so one key
+    #   gives one digest in all operations of the client).
     # @return [String,NilClass]
     #
     # @api private
     # @since 2.2.0
-    def lock_key_attribute(lock_key, trace_lock_names)
+    def lock_key_attribute(lock_key, trace_lock_names, trace_lock_key_digest_length)
       case trace_lock_names
       when :plain then lock_key
-      when :digest then Digest::SHA256.hexdigest(lock_key)[0, LOCK_KEY_DIGEST_LENGTH]
+      when :digest then Digest::SHA256.hexdigest(lock_key)[0, trace_lock_key_digest_length]
       when :hidden then nil
       end
     end
@@ -99,16 +92,17 @@ module RedisQueuedLocks::Tracing
     #
     # @param lock_keys [Array<String>]
     # @param trace_lock_names [Symbol] `:plain`, `:digest` or `:hidden`.
+    # @param trace_lock_key_digest_length [Integer] See `#lock_key_attribute`.
     # @return [Array<String>,NilClass]
     #
     # @api private
     # @since 2.2.0
-    def lock_keys_attribute(lock_keys, trace_lock_names)
+    def lock_keys_attribute(lock_keys, trace_lock_names, trace_lock_key_digest_length)
       case trace_lock_names
       when :plain then lock_keys
       when :digest
         lock_keys.map do |lock_key|
-          Digest::SHA256.hexdigest(lock_key)[0, LOCK_KEY_DIGEST_LENGTH] #: String
+          Digest::SHA256.hexdigest(lock_key)[0, trace_lock_key_digest_length] #: String
         end
       when :hidden then nil
       end

@@ -5937,6 +5937,31 @@ RSpec.shared_examples 'redis_queued_locks' do
         lock_key_queue: digest.call('rql:lock_queue:trace.names')
       )
 
+      # NOTE: (digest length) client-wide `config['trace_lock_key_digest_length']`: the lock
+      #   acquirement, the series, the mutation operations
+      short_tracer = test_tracer_class.new
+      short_client = RedisQueuedLocks::Client.new(redis) do |config|
+        config['tracer'] = short_tracer
+        config['trace_lock_names'] = :digest
+        config['trace_lock_key_digest_length'] = 8
+      end
+      short_client.lock('trace.names', ttl: 10_000) { :block }
+      short_client.lock_series('trace.names.a', 'trace.names.b') { :block }
+      short_client.lock('trace.names', ttl: 10_000)
+      short_client.extend_lock_ttl('trace.names', 1_000)
+      short_client.unlock('trace.names')
+      expect(short_tracer.span('redis_queued_locks.lock')[:attributes][:lock_key])
+        .to eq(Digest::SHA256.hexdigest(lock_key)[0, 8])
+      expect(short_tracer.span('redis_queued_locks.lock_series')[:attributes][:lock_keys])
+        .to eq(lock_keys.map { |key| Digest::SHA256.hexdigest(key)[0, 8] })
+      expect(short_tracer.span('redis_queued_locks.extend_lock_ttl')[:attributes][:lock_key])
+        .to eq(Digest::SHA256.hexdigest(lock_key)[0, 8])
+      expect(short_tracer.span('redis_queued_locks.explicit_lock_release')[:attributes]).to eq(
+        lock_key: Digest::SHA256.hexdigest(lock_key)[0, 8],
+        lock_key_queue: Digest::SHA256.hexdigest('rql:lock_queue:trace.names')[0, 8]
+      )
+      expect(short_tracer.lifo_violations).to eq(0)
+
       # NOTE: (RBS) a type-invalid value can't reach the runtime validation under the RBS runtime
       #   type checks (the hook raises first)
       unless RBS_RUNTIME_TEST
@@ -6141,6 +6166,11 @@ RSpec.shared_examples 'redis_queued_locks' do
         valid.call('trace_lock_names', :hidden)
         invalid.call('trace_lock_names', :none)
         invalid.call('trace_lock_names', 'digest')
+        valid.call('trace_lock_key_digest_length', 1)
+        valid.call('trace_lock_key_digest_length', 64)
+        invalid.call('trace_lock_key_digest_length', 0)
+        invalid.call('trace_lock_key_digest_length', 65)
+        invalid.call('trace_lock_key_digest_length', '16')
         valid.call('lock_keeper.trace_ticks', true)
         invalid.call('lock_keeper.trace_ticks', nil)
       end
@@ -6416,6 +6446,97 @@ RSpec.shared_examples 'redis_queued_locks' do
         allow(SecureRandom).to receive(:rand).with(100).and_return(15)
         expect(sampler.sampling_happened?(15)).to eq(false)
         expect(sampler.sampling_happened?(16)).to eq(true)
+      end
+
+      specify 'the instrumentation: c.use sets the tracing defaults of the new clients' do
+        require 'redis_queued_locks/tracing/open_telemetry/instrumentation'
+        instrumentation = RedisQueuedLocks::Tracing::OpenTelemetry::Instrumentation.instance
+        name = 'RedisQueuedLocks::Tracing::OpenTelemetry'
+        # NOTE: the installation changes the defaults of the config (restored after the example)
+        library_config = RedisQueuedLocks::Config.new
+        installed_keys = ['tracer', *RedisQueuedLocks::Tracing::OpenTelemetry::Instrumentation::OPTIONS]
+        otel_logger = OpenTelemetry.logger
+        otel_error_handler = OpenTelemetry.error_handler
+        otel_log = StringIO.new
+        configure = lambda do |options|
+          OpenTelemetry::SDK.configure do |c|
+            c.logger = Logger.new(otel_log)
+            c.add_span_processor(
+              OpenTelemetry::SDK::Trace::Export::SimpleSpanProcessor.new(otel_exporter)
+            )
+            c.use(name, options)
+          end
+        end
+
+        begin
+          # NOTE: registered by the require: the name of `c.use`
+          expect(OpenTelemetry::Instrumentation.registry.lookup(name)).to equal(instrumentation)
+          expect(instrumentation.version).to eq(RedisQueuedLocks::VERSION)
+
+          # NOTE: (invalid options) reported by the SDK (never raised), nothing is changed
+          configure.call({ trace_lock_names: :none })
+          configure.call({ trace_lock_tries: true })
+          expect(instrumentation.installed?).to eq(false)
+          expect(otel_log.string).to include('"trace_lock_names"', ':trace_lock_tries')
+          expect(RedisQueuedLocks::Client.new(redis).config['tracer'])
+            .to eq(RedisQueuedLocks::Tracing::VoidTracer)
+          expect { instrumentation.install({ enabled: 'yes' }) }.to raise_error(
+            RedisQueuedLocks::ArgumentError, /:enabled option/
+          )
+
+          # NOTE: (enabled: false) not installed
+          configure.call({ enabled: false, trace_lock_names: :digest })
+          expect(instrumentation.installed?).to eq(false)
+          expect(RedisQueuedLocks::Client.new(redis).config['trace_lock_names']).to eq(:plain)
+
+          # NOTE: installed: the OpenTelemetry tracer, the parent-based sampler, the options
+          configure.call({
+            trace_lock_names: :digest,
+            trace_lock_key_digest_length: 8,
+            'lock_keeper.trace_ticks' => true
+          })
+          expect(instrumentation.installed?).to eq(true)
+          expect(instrumentation.config).to eq({
+            'tracer' => RedisQueuedLocks::Tracing::OpenTelemetry,
+            'trace_sampler' => RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler,
+            'trace_lock_names' => :digest,
+            'trace_lock_key_digest_length' => 8,
+            'lock_keeper.trace_ticks' => true
+          })
+          client = RedisQueuedLocks::Client.new(redis)
+          expect(client.config['tracer']).to eq(RedisQueuedLocks::Tracing::OpenTelemetry)
+          expect(client.config['trace_sampler'])
+            .to eq(RedisQueuedLocks::Tracing::OpenTelemetry::ParentBasedSampler)
+          expect(client.config['lock_keeper.trace_ticks']).to eq(true)
+          client.lock('otel.use', ttl: 10_000) { nil }
+          expect(otel_spans.call['redis_queued_locks.lock'].attributes).to include(
+            'redis_queued_locks.lock_key' => Digest::SHA256.hexdigest('rql:lock:otel.use')[0, 8]
+          )
+
+          # NOTE: the config of a client wins; installed once per process
+          own_client = RedisQueuedLocks::Client.new(redis) do |config|
+            config['tracer'] = RedisQueuedLocks::Tracing::VoidTracer
+          end
+          expect(own_client.config['tracer']).to eq(RedisQueuedLocks::Tracing::VoidTracer)
+          expect(instrumentation.install({ trace_lock_names: :hidden })).to eq(true)
+          expect(RedisQueuedLocks::Client.new(redis).config['trace_lock_names']).to eq(:digest)
+
+          # NOTE: the file without the instrumentation registry of the SDK: a clear LoadError
+          hide_const('OpenTelemetry::Instrumentation')
+          expect do
+            load(File.expand_path(
+              '../lib/redis_queued_locks/tracing/open_telemetry/instrumentation.rb', __dir__
+            ))
+          end.to raise_error(LoadError, %r{require 'opentelemetry/sdk' before})
+        ensure
+          installed_keys.each do |config_key|
+            RedisQueuedLocks::Config.setting(config_key, library_config[config_key])
+          end
+          instrumentation.instance_variable_set(:@installed, false)
+          instrumentation.instance_variable_set(:@config, {}.freeze)
+          OpenTelemetry.logger = otel_logger
+          OpenTelemetry.error_handler = otel_error_handler
+        end
       end
     end
   end
@@ -9501,7 +9622,7 @@ RSpec.shared_examples 'redis_queued_locks' do
           false, 15, RedisQueuedLocks::Logging::Sampler, false,
           false, 15, RedisQueuedLocks::Instrument::Sampler, false,
           RedisQueuedLocks::Tracing::VoidTracer,
-          false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
+          false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, 16, nil
         )
       end.to raise_error(RedisQueuedLocks::ArgumentError, /rw_mode/)
       # NOTE: (RBS) a type-invalid value (`nil` for `bool all_read_locks`) can't reach the runtime
@@ -9515,7 +9636,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
             false, 15, RedisQueuedLocks::Instrument::Sampler, false,
             RedisQueuedLocks::Tracing::VoidTracer,
-            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, 16, nil
           )
         end.to raise_error(RedisQueuedLocks::ArgumentError, /all_read_locks/)
         # NOTE: `all_read_locks` is ignored for `:write` mode
@@ -9527,7 +9648,7 @@ RSpec.shared_examples 'redis_queued_locks' do
             false, 15, RedisQueuedLocks::Logging::Sampler, false,
             false, 15, RedisQueuedLocks::Instrument::Sampler, false,
             RedisQueuedLocks::Tracing::VoidTracer,
-            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, nil
+            false, 15, RedisQueuedLocks::Tracing::Sampler, false, :plain, 16, nil
           )
         ).to eq({ ok: false, result: :async_expire_or_no_lock })
       end
