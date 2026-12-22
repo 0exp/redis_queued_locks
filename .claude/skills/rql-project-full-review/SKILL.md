@@ -60,12 +60,12 @@ Doubtful cases: a deviation that matches the spirit of a documented decision but
    `RedisQueuedLocks::VERSION` (`lib/redis_queued_locks/version.rb`), the CHANGELOG `[Unreleased]` head.
 2. Instructions: `CLAUDE.md`, `.claude/project-overview.md`, every `.claude/rules/*.md`, every
    `.claude/skills/*/SKILL.md` and templates.
-3. User docs: `README.md` (TOC, method sections, config block, `## Logging`, `### Instrumentation Events`,
+3. User docs: `README.md` (TOC, method sections, config block, `## Logging`, `## Tracing`, `### Instrumentation Events`,
    Requirements, Roadmap, Build and Develop), `CHANGELOG.md`.
-4. Tooling: `redis_queued_locks.gemspec`, `Gemfile`, `Rakefile`, `spec/support/parallel_runner.rb`, `.rubocop.yml`,
+4. Tooling: `redis_queued_locks.gemspec`, `Gemfile`, `gemfiles/*`, `Rakefile`, `spec/support/parallel_runner.rb`, `.rubocop.yml`,
    `.rubocop.rbs.yml`, `Steepfile`, `rbs_collection.yaml`, `.github/workflows/*.yml`.
 5. Code: `lib/**` (dependency order: `resource.rb`, `config.rb`, `errors.rb`, `utilities.rb`, `acquirer/acquire_lock/*`,
-   `acquirer/lock_series/*`, other `acquirer/*`, `lock_keeper*`, `client.rb`, `swarm*`, `logging/`, `instrument/`, then the rest of `lib/`: `config/`, `utilities/`,
+   `acquirer/lock_series/*`, other `acquirer/*`, `lock_keeper*`, `client.rb`, `swarm*`, `logging/`, `instrument/`, `tracing.rb`, `tracing/`, then the rest of `lib/`: `config/`, `utilities/`,
    `data.rb`, `debugger*`, `stats/`),
    `sig/**`, `spec/spec_helper.rb`; specs only for coverage (`rql-code-review` §3).
 6. Build the two ledgers of §1 (intentional, deferred) from these files before looking for findings.
@@ -96,8 +96,14 @@ Big areas are read in full, not sampled: an audit claim "X holds everywhere" nee
     where the rules require one, the lock-family options in all four lock methods (`arguments.md#10`);
   - every `setting` in `config.rb`: `validate`, its `Config#[]` overload line in `config.rbs`, the README config
     block, the overview "Configuration" table;
-  - every visitor method: the same name in the Log and Instr visitors; every event/log key in README `## Logging` /
+  - every visitor method: the same name in the Log, Instr and Trace visitors where they report the same event; every event/log key in README `## Logging` /
     `### Instrumentation Events` and the overview "Instrumentation events";
+    every span, span event and attribute (`TraceVisitor`s, the inline spans of the mutation modules and info queries) in README `### Trace Spans`;
+  - tracing (`visitors.md#15`-`#18`): each mutation module and info query has its span with the validations before it; every tracing `setting` except
+    `tracer` is in `Tracing::OpenTelemetry::Instrumentation::OPTIONS` and in the README option list; the port is the same in `VoidTracer`,
+    `Tracing::OpenTelemetry`, `Tracing.valid_interface?`, `_Traceable` and README;
+    `git grep -nE "require.*opentelemetry" -- lib` finds only comments and messages;
+    `git grep -nE "tracer\.(start|finish|add)_" -- lib`: only in `TraceVisitor`s and inside `run_non_critical`;
   - every error class in `errors.rb`: under the right base, in the overview "Errors", raised somewhere (or
     documented as public API kept for compatibility);
   - YARD: `@api`/`@since`/`@version` on every class/module/method; no `@since`/`@version` newer than the unreleased
@@ -120,20 +126,21 @@ Big areas are read in full, not sampled: an audit claim "X holds everywhere" nee
   another requires); the "Known debt" lists are consistent across CLAUDE.md, overview and rule files.
 
 ### C. User docs ↔ code
-- README: every public method, keyword and default, config key and default, result shape, event and payload key,
+- README: every public method, keyword and default, config key and default, result shape, event and payload key, span and attribute,
   error, limitation and requirement matches the code; TOC entries and anchors resolve; `readme.md` rules followed.
 - CHANGELOG: `[Unreleased]` covers the user-visible changes and the marked infrastructure changes
   (`changelog.md#10`) since the last release tag (`git describe --tags --abbrev=0`, `git log <tag>..HEAD
   --format=%s`); entries follow `changelog.md`; the gem
   version in `version.rb` and the latest released section agree.
 - gemspec: Ruby requirement and runtime deps (`redis-client` only) match CLAUDE.md, README Requirements and the CI
-  Ruby version.
+  Ruby version; the optional OpenTelemetry versions of Requirements match `gemfiles/opentelemetry_api_min.gemfile` and its lockfile; both lockfiles
+  contain the current `VERSION`.
 
 ### D. Defects in the code (the hunt)
 Independent of the instructions, look for real bugs with a concrete scenario: race windows (name the interleaving
 and why `WATCH` does not catch it), reply positions vs the commands of a pipeline/transaction, `nil`/missing key
 handling, `PTTL` sentinels, unit mix-ups, infinite scores, error paths (`ensure`, `rescue` scope, swallowed errors
-outside the documented `rescue nil` of observability), thread/fiber/Ractor safety (shared mutable state, the
+outside the documented `rescue nil` of observability), spans left unfinished or finished out of order, thread/fiber/Ractor safety (shared mutable state, the
 keeper's mutex and interrupts), resource leaks (connections, threads), RBS that does not match runtime values, dead
 code. Concentrate on the lock safety core first (`acquire_lock/*`, `lock_series/*`, `lock_keeper*`, releases), then
 the operations, then the swarm. Every candidate goes through §1 (a documented limitation is not a defect).

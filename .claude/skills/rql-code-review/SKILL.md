@@ -51,7 +51,7 @@ details are, and what must not be reported.
   Flag them only when they are committed or about to be.
 - Big diffs: learn the intent first (commit subjects `git log --format=%s <base>..HEAD`, the CHANGELOG
   `[Unreleased]` and overview hunks), then review in dependency order: `resource.rb`/`config.rb` →
-  `acquire_lock/*` → other `acquirer/*` → `client.rb` → `swarm/*` → `sig/` → docs; specs last, for coverage only.
+  `tracing*`/`logging*`/`instrument*` → `acquire_lock/*` → `lock_series/*` → `lock_keeper*` → other `acquirer/*` → `client.rb` → `swarm/*` → `sig/` → docs; specs last, for coverage only.
 
 ## 2. Context to load before judging
 
@@ -65,6 +65,8 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
 | `lib/redis_queued_locks/acquirer/**` | + `acquirer.md`, `arguments.md`, `visitors.md` |
 | `client.rb`, `config.rb`, `swarm.rb` | + `arguments.md` |
 | `swarm/**`, `sig/redis_queued_locks/swarm/**` | + `swarm.md` |
+| `lock_keeper.rb`, `lock_keeper/**` | + `visitors.md`, `arguments.md`; overview "Lock auto extension" |
+| `Gemfile*`, `gemfiles/**`, `version.rb`, `.github/workflows/**` | `git.md` (rules 6, 10), `tests.md`, `readme.md` (rules 4, 5) |
 | `logging/**`, `instrument/**`, `tracing.rb`, `tracing/**`, `lock_keeper/*_visitor.rb` | + `visitors.md` |
 | `sig/**`, `Steepfile`, `rbs_collection.yaml` | `type-checking.md` |
 | `spec/**` | `tests.md` (coverage expectations only, see §3) |
@@ -94,6 +96,11 @@ priorities", key layout, "Lock index", lock lookup modes, events, errors, conven
     `drop_dead_requests_by_priority`;
   - the `'priority'` (`Resource.lock_request_priority`) and `'hst_id'` (`Resource.host_identifier_from_acquirer`) fields
     of a request in `QueueInfo.fully_queue_info` and `Queues.extract_queues_info`;
+  - the spans of the lock path: `AcquireLock::TraceVisitor` + `YieldExpire::TraceVisitor` ↔ `LockSeries::TraceVisitor` and their start/finish flow
+    in `acquire_lock`/`yield_expire` ↔ `lock_series` (error capture, reverse finish order, `decreased_ttl` only when decreased); the inline span
+    block of the 9 mutation modules and of the 7 info query modules;
+  - the tracer port: `VoidTracer` ↔ `Tracing::OpenTelemetry` ↔ `Tracing.valid_interface?` ↔ `_Traceable` (`visitors.md#17`);
+  - the tracing `setting`s of `config.rb` ↔ `Tracing::OpenTelemetry::Instrumentation::OPTIONS` (all of them except `tracer`, set by `install`);
   - lock-family options in `Client#lock`, `#lock!`, `#lock_series`, `#lock_series!` and the keyword lists of
     `AcquireLock.acquire_lock` and `LockSeries.lock_series`.
 - Next version for `@since`/`@version`: the version the unreleased work already uses (`git diff <base> -- lib |
@@ -268,7 +275,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   (`arguments.md#1`, `#3`); a new public option goes to every `Client` variant with a `config` default
   (`arguments.md#2`, `#10`) and is forwarded by name with shorthand; defaults live only in `Client`, internal
   params are required (`arguments.md#4`); positional order: subject → domain data → observability tail
-  `logger, instrumenter, instrument, log_sampling_*, log_sample_this, instr_sampling_*, instr_sample_this`, lock key
+  `logger, instrumenter, instrument, log_sampling_*, log_sample_this, instr_sampling_*, instr_sample_this,
+  tracer, trace_*, trace_attributes` (the exact tracing tails: `arguments.md#5`), lock key
   params `lock_key, rw_mode, lock_key_queue, read_lock_key_queue, lock_readers_key, read_lock_key, lock_name,
   acquirer_id, host_id, ...`, TTL params `ttl, queue_ttl, lock_index_enabled, lock_index_grace_period`
   (`arguments.md#5`); every call site and the RBS updated with the signature.
@@ -290,10 +298,11 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 - Config: `setting` + `validate` in `config.rb` (booleans `val == true || val == false`, Integers with ranges; per-call
   numeric options validated with the same ranges in the operation module, `logic.md#7`), dotted
   keys for groups, unit in a trailing `# NOTE:` comment, read as `config['key']` (`logic.md#7`), one typed
-  `Config#[]` overload line per key in `config.rbs` (`type-checking.md#12`). Errors:
+  `Config#[]` overload line per key in `config.rbs` (`type-checking.md#12`), a tracing key also in `Instrumentation::OPTIONS` (`logic.md#7`). Errors:
   `class XError < Error; end` in `errors.rb`, each under the global base of its branch (`Error`, `ArgumentError`,
   `Exception`: super exceptional cases only, with the reason in the comment; `logic.md#15`). Runtime dependencies:
-  `redis-client` only; dev gems in `Gemfile`.
+  `redis-client` only; dev gems in `Gemfile`; a changed `Gemfile`/`Gemfile.lock`/gemspec dependency/`VERSION` without the rebuilt
+  `gemfiles/opentelemetry_api_min.gemfile.lock` turns CI red (`git.md#6`).
 - `AcquireLock`: new behavior as a new step or mixin with `# Step N.x` numbering and consistent `acq_process` keys
   (`acquirer.md#10`).
 
@@ -339,10 +348,14 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   `lock_keys_attribute`, computed once per operation, only when traced); `trace_attributes` merged into a child span or not
   validated without tracing; a tracer call outside `rescue nil`/`run_non_critical`; a `Client` method that changes keys
   without `tracer:`/`trace_*` keywords (`trace_attributes:`, `trace_lock_names:` where its span has lock keys); a new
-  span/event/attribute missing in README `### Trace Spans`.
+  span/event/attribute missing in README `### Trace Spans`; an attribute value the adapter drops (a Hash, an object, an Array with `nil`) or a
+  computed leftover instead of `nil` (`#16`); `meta`/`instrument`/lock data in attributes; a partial change of the tracer port (`#17`); an
+  OpenTelemetry API call missing in the minimal version or in the stub, a `require` of OpenTelemetry or a load-time reference to it outside the
+  opt-in file (`#18`).
 - Event names and payload keys are public API: no rename/removal without the user's request; no new event on
   the default write success path (`#13`); new or changed log keys/payload keys go to README `## Logging` /
-  `### Instrumentation Events` and CHANGELOG (`#14`).
+  `### Instrumentation Events` and CHANGELOG (`#14`). Span, span event and attribute names are public API too (dashboards and alerts of the
+  users depend on them).
 
 ### I. Types (`type-checking.md`)
 - Every changed method, param, return shape, constant or ivar is mirrored in `sig/` (`#1`): nested module blocks,
@@ -414,13 +427,17 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   (a separate liveness registry of request deadlines was rejected by the user: don't propose it).
 - Lock keys and `meta` in the messages of the errors recorded by the tracer with `trace_lock_names: :digest`/`:hidden`
   (overview "Tracing", the user's decision: the mode covers the span attributes only, applications filter the errors).
+- Settled design of tracing (overview "Tracing"): no swarm spans, info query spans and keeper tick spans off by default, tick spans as linked root
+  spans, the successful extensions as a counter, no config default of `trace_attributes`, `trace_lock_key_digest_length` as a config-only option,
+  the documented limitations (a keeper event after the finished hold span, an asynchronous exception that skips `detach`), the inline span blocks
+  duplicated in the operation modules (independence).
 - Unused `Resource` methods marked `# NOTE: (debug)` (manual runtime checks, `logic.md#17`); report a debug method
   only when it is wrong for a key family it can get.
 - Known limitations kept by the user: `YieldExpire` write release (`EXPIRE 0`) and ttl decrease without an owner
   check (without `auto_extend`: a block with a lease must check the owner); `HMGET`/`HGET`→`DEL` without `WATCH` in `ReleaseLocksOf`/`ReleaseLocksOfAcquirer`/`ReleaseLocksOfHost`/`FlushZombies`; `unlock` dropping the data of a reader
   re-acquired between its two round trips; `zombie_acquirers` vs `flush_zombies` acquirer sets.
 - Known debt: `WithAcqTimeout` → `LockInfo`/`QueueInfo`; rspec-retry, disabled coverage minimum;
-  `sleep(0.1)` readiness waits and missing logging in the swarm;
+  `sleep(0.1)` readiness waits and missing logging/instrumentation/tracing in the swarm (its info methods too);
   one flusher per process; `EVAL` without `SCRIPT LOAD`.
 - "Recommendations (proposed, not yet project policy)" in the rule files: never violations; mention one only as an
   optional suggestion for touched code.
@@ -451,7 +468,7 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   reports the completion checks instead of re-running them (see "When to run"). Don't run the specs without
   asking: they need a local Redis; when asked, run them in parallel processes (`rake rspec:parallel`: ~1 minute,
   flushes db `0..2n-1` for `n` workers; the serial `rake rspec`, ~6 minutes and db 0/1, only for the one-process checks
-  of `tests.md#1`).
+  of `tests.md#1`). A change of `tracing/open_telemetry*` or of its stub: also the minimal bundle command of `CLAUDE.md`.
 
 ## 7. Report
 

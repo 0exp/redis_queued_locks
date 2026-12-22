@@ -642,7 +642,10 @@ sampled like logs and instrumentation; README "Tracing" lists every span, event 
   never `rescue Exception`); a failure result (`{ ok: false }`) is attributes (`acquired: false`, `result`); the internal
   timeout that interrupts an attempt ends the attempt span without an error (`result: :interrupted`).
 - Attributes: the instrumentation payload keys (`lock_key`, `rw_mode`, `priority`, `acq_id`, ...) and the values of the payloads; the
-  attribute Hashes are built after the guards (no allocation without a span), `Tracing::NO_ATTRIBUTES` for empty ones.
+  attribute Hashes are built after the guards (no allocation without a span), `Tracing::NO_ATTRIBUTES` for empty ones. A fact that did not
+  happen is `nil` (not recorded), never a sentinel or a computed leftover: `decreased_ttl` of the release spans is set only when the ttl
+  is really decreased (`nil` for `:expire`, for a series without extended locks and when the block works longer than the extension: the
+  computed value is not positive, no command is sent).
 - Custom attributes (`trace_attributes:`, all 14 traced `Client` methods and the info queries, `nil` by default, no config: like `instrument:`): a Hash with
   String keys merged into the start attributes of the root span of the operation only (`redis_queued_locks.lock`, `.lock_series`, the
   span of a mutation operation; never the children, the events or the tick spans); validated always, traced or not
@@ -697,7 +700,7 @@ hierarchy: `LockAlreadyObtainedError`, `LockAcquirementTimeoutError`, `LockAcqui
 `RedisQueuedLocks::Exception < ::Exception` (`@api private`, super exceptional cases only: the internal
 `*IntermediateTimeoutError`s of `Timeout.timeout` for `timeout` and `timed`; like `Timeout::ExitException`,
 `rescue => e`/`rescue StandardError`/`rescue Timeout::Error`/`rescue nil` of the interrupted code (the user
-block, logger and instrumenter calls) can not swallow them; the library converts them to the public errors/results).
+block, logger, instrumenter and tracer calls) can not swallow them; the library converts them to the public errors/results).
 redis-client sends `UNWATCH` on an interrupted `multi(watch:)` only for `StandardError`s, so every `with` block
 around a `multi(watch:)` (`TryToLock`, `TryToLockSeries`, `ExtendLockTTL` read extensions, `ReleaseLockSeries` write release) rescues
 both internal timeouts and `Timeout::ExitException` (the user's `Timeout.timeout` without an exception class), closes
@@ -761,7 +764,7 @@ lib/redis_queued_locks/
   resource.rb                      keys and identities
   data.rb, errors.rb, utilities.rb, utilities/lock.rb, debugger/, version.rb
 sig/                               RBS mirror of lib/ + sig/vendor stubs (redis_client, active_support, semantic_logger, opentelemetry), manifest.yml (dependencies of the signatures)
-spec/                              redis_queued_locks_spec.rb (~10.5k lines, integration: shared examples run with both lock lookup modes), redis_queued_locks/config_spec.rb (Redis-free: `Config#[]` RBS table == `setting` registry), redis_queued_locks/opentelemetry_api_stub_spec.rb (Redis-free: `sig/vendor/opentelemetry.rbs` == the loaded `opentelemetry-api`), spec_helper.rb, setup_simplecov.rb, support/parallel_runner.rb (the `rake rspec:parallel` runner, not a spec)
+spec/                              redis_queued_locks_spec.rb (~13k lines, integration: shared examples run with both lock lookup modes), redis_queued_locks/config_spec.rb (Redis-free: `Config#[]` RBS table == `setting` registry), redis_queued_locks/opentelemetry_api_stub_spec.rb (Redis-free: `sig/vendor/opentelemetry.rbs` == the loaded `opentelemetry-api`), spec_helper.rb, setup_simplecov.rb, support/parallel_runner.rb (the `rake rspec:parallel` runner, not a spec)
 .github/workflows/                 tests, lint, typecheck-static, typecheck-runtime
 gemfiles/                          opentelemetry_api_min.gemfile + lockfile (the main `Gemfile` + the minimal supported `opentelemetry-api` and SDK: the OpenTelemetry specs in CI)
 .claude/                           this overview, rules/*.md (path-scoped rules), settings.json (shared Claude Code settings: the ruby-lsp plugin of the `LSP` tool, rules/code-navigation.md), skills/rql-code-review (review of the changes), skills/rql-project-full-review (full audit of the repository, on request)
@@ -777,7 +780,7 @@ Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
 - Ruby >= 4.0; stdlib `timeout`, `securerandom`, `logger`, `monitor`, `digest` (`timeout`, `securerandom`, `logger`, `digest` and `redis-client` are required at the top of `lib/redis_queued_locks.rb`); Thread, Fiber, Ractor, Monitor
 - Redis server `>= 7`, `~> 8.x`, protocol RESP3 (README "Requirements"): WATCH/MULTI, EVAL (Lua), ZSET, HASH, PTTL/PEXPIRE (NX/GT: Redis >= 7), SCAN/ZSCAN
 - `redis-client ~> 0.20`
-- Optional, duck-typed: any `::Logger`-compatible logger; any `#notify(event, payload)` instrumenter (ActiveSupport adapter included; SemanticLogger has only an RBS stub); any tracer (`start_span`/`add_event`/`finish_span`; the OpenTelemetry adapter needs the `opentelemetry-api` gem of the application, its opt-in SDK instrumentation the `opentelemetry-sdk`, both `~> 1.0`, not dependencies)
+- Optional, duck-typed: any `::Logger`-compatible logger; any `#notify(event, payload)` instrumenter (ActiveSupport adapter included; SemanticLogger has only an RBS stub); any tracer (`start_span`/`start_root_span`/`add_event`/`finish_span`; the OpenTelemetry adapter needs the `opentelemetry-api` gem of the application, its opt-in SDK instrumentation the `opentelemetry-sdk`, both `~> 1.0`, not dependencies)
 
 ### Test / development
 - RSpec 3.13: random order, no monkey patching, `expect` syntax, `Thread.abort_on_exception = true`
@@ -789,7 +792,7 @@ Rakefile, Steepfile, rbs_collection.yaml, .rubocop.yml, .rubocop.rbs.yml
   - `.rubocop.yml`: Ruby sources (general, rake, rspec presets; plugins rubocop-rspec, -performance, -rake, -thread_safety); several Metrics cops disabled
   - `.rubocop.rbs.yml`: RBS cops only (rbs preset, plugin rubocop-on-rbs, no project index): `RBS/*` on `sig/**/*.rbs` and `RBSInline/*` on inline annotations in `lib/**/*.rb`; Ruby cop departments are excluded explicitly because inline `# rubocop:enable` directives would re-enable them despite `DisabledByDefault`
 - rake, bundler, pry, pry-doc, reline, activesupport 8.1
-- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example); `gemfiles/opentelemetry_api_min.gemfile`: the same bundle with `opentelemetry-api` 1.0.0 (SDK 1.0.3: the minimal SDK of the instrumentation), its own lockfile rebuilt from `Gemfile.lock` after a dependency change (the command is in the gemfile; CI installs it frozen)
+- opentelemetry-sdk 1.13 (`Gemfile`, required by `spec_helper.rb`): the specs of the OpenTelemetry tracer (in-memory span exporter, global tracer provider per example); `gemfiles/opentelemetry_api_min.gemfile`: the same bundle with `opentelemetry-api` 1.0.0 (SDK 1.0.3: the minimal SDK of the instrumentation), its own lockfile rebuilt from `Gemfile.lock` after a dependency change or a version bump (it contains the version of the gem; the command is in the gemfile; CI installs it frozen: a stale lockfile fails the `tests` job)
 - ruby-lsp 0.26 (`Gemfile`): the language server of the Claude Code `LSP` tool (the `ruby-lsp` plugin enabled in `.claude/settings.json`; usage rules: `.claude/rules/code-navigation.md`)
 
 ### Rake tasks
@@ -814,8 +817,8 @@ All workflows skip a push that changes only the gem documentation files (`paths-
 - YARD tags on every class/method: `@api public|private`, `@since`, `@version` (methods: bump on a behavior/signature change; classes/modules: only on an interface change: signatures, added/removed methods, `extend`/`include`/`prepend` or the superclass; `logic.md#2`); `# @since` right above each `include`/`extend`/`prepend` line (the version that added the mixin).
 - Every `lib/` change gets a matching `sig/` RBS update; use `# steep:ignore` only where Steep can't infer types.
 - New operation: new `Acquirer::*` module, thin `Client` method (+ `!` variant if it should raise), RBS, spec.
-- New config option: `setting` (+ `validate`) in `config.rb` + the typed `Config#[]` overload line in `sig/redis_queued_locks/config.rbs`, read via `config['key']`, document defaults.
-- Development gems go in `Gemfile` (`Gemspec/DevelopmentDependencies: Gemfile`), not the gemspec.
-- This overview and `.claude/rules/*.md` are updated in the same change as the code (keys, options, results, events, algorithm steps, limitations); README and CHANGELOG `[Unreleased]` for user-visible behavior (log keys and instrumentation payloads: README `## Logging` / `### Instrumentation Events`; the full README sync list: `.claude/rules/readme.md`); CHANGELOG entries are compact, subject-level changes only, plus the project infrastructure (`.claude` instructions, CI, specs-only changes, dev dependencies) with bold area markers (`.claude/rules/changelog.md`).
+- New config option: `setting` (+ `validate`) in `config.rb` + the typed `Config#[]` overload line in `sig/redis_queued_locks/config.rbs`, read via `config['key']`, document defaults; a tracing option also goes to `Tracing::OpenTelemetry::Instrumentation::OPTIONS` (`logic.md#7`).
+- Development gems go in `Gemfile` (`Gemspec/DevelopmentDependencies: Gemfile`), not the gemspec; `gemfiles/` is excluded from the packaged gem (`spec.files`), its lockfile follows `Gemfile.lock` and `VERSION` (`git.md#6`).
+- This overview and `.claude/rules/*.md` are updated in the same change as the code (keys, options, results, events, algorithm steps, limitations); README and CHANGELOG `[Unreleased]` for user-visible behavior (log keys, instrumentation payloads, spans: README `## Logging` / `### Instrumentation Events` / `### Trace Spans`; the full README sync list: `.claude/rules/readme.md`); CHANGELOG entries are compact, subject-level changes only, plus the project infrastructure (`.claude` instructions, CI, specs-only changes, dev dependencies) with bold area markers (`.claude/rules/changelog.md`).
 - Temporary debt: rspec-retry, disabled coverage minimum, the swarm README docs (pending rework, `readme.md#9`: the reserved anchors, the `swarm.*` keys out of `### Configuration`, no swarm method sections; all these exceptions are removed by the rework).
 - Specs (`spec/**/*_spec.rb`) are not ideal and will be totally reworked (header `NOTE` of `spec/redis_queued_locks_spec.rb`): until then any coding principle may be broken there; code review checks only that the library behavior is covered and that changed expectations are correct (`.claude/skills/rql-code-review`).
