@@ -4,8 +4,9 @@
 #   "Requirements"): the CI job `Tests (RSpec)` runs the specs of the OpenTelemetry tracer, of its
 #   SDK instrumentation and of the API stub (`sig/vendor/opentelemetry.rbs`) with it
 #   (`.github/workflows/tests.yml`); the other gems are the
-#   gems of the main bundle (`Gemfile`): after a change of `Gemfile`, `Gemfile.lock` or the gemspec
-#   dependencies, rebuild the lockfile from the main one (the CI bundle is frozen):
+#   gems of the main bundle (`Gemfile`): after a change of `Gemfile`, `Gemfile.lock`, the gemspec
+#   dependencies or the gem version (`version.rb`: both lockfiles contain it), rebuild the lockfile
+#   from the main one (the CI bundle is frozen):
 #   `cp Gemfile.lock gemfiles/opentelemetry_api_min.gemfile.lock && \
 #    BUNDLE_GEMFILE=gemfiles/opentelemetry_api_min.gemfile bundle lock`
 eval_gemfile File.expand_path('../Gemfile', __dir__)

@@ -369,7 +369,8 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 
 ### J. Ruby style of the codebase
 - `# frozen_string_literal: true`; compact constant paths (`module RedisQueuedLocks::Acquirer::Keys`); namespace
-  files only `require_relative` (`logic.md#1`).
+  files start with the `require_relative`s of their children (own code after them is fine: the port functions of `logging.rb`,
+  `instrument.rb`, `tracing.rb`, the facade of `swarm.rb`) (`logic.md` "Observed conventions", `#1`).
 - YARD on every class, module, constant, attr and method: `@param`/`@option`/`@return` (`Format: { ... }` for hash
   results), blank `#`, `@api public|private`, `@since <next>`; a new `include`/`extend`/`prepend` line has
   `# @since <next>` right above it (no YARD block; the version that added the mixin); behavior/signature changes bump
