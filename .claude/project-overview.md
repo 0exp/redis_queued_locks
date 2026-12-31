@@ -74,7 +74,8 @@ Client#lock / #lock! (rw_mode:)            #lock_series / #lock_series! (one mod
 AcquireLock Step 0.1 (RW)                          validates the mode; the keys are computed once (read_lock_key: readers only)
   ▼
 TryToLock (each attempt and pre-check)             WATCH: writers [lock_key, lock_readers_key], readers [lock_key] only
-  │                                                (readers never abort each other); one state pipeline: HGET acq_id,
+  │                                                (readers never abort each other); one state pipeline: WATCH (the
+  │                                                attempt only, the first command), HGET acq_id,
   │                                                TIME, own reader score, longest reader (writers); the conditions:
   │                                                write = no write lock + no live reader (score > Redis now),
   │                                                read = no write lock; the order: write = head of the write queue +
@@ -228,12 +229,25 @@ Tracing.should_trace? (once per operation)              tracer + enabled + sampl
 
 | Mixin | Role |
 |---|---|
-| `TryToLock` (`try_to_lock.rb`) | One attempt: `multi(watch:)` (write: lock key + readers registry, read: lock key only), one pipelined read of the lock state (`HGET acq_id`, `TIME`, own reader score, longest reader: write requests only), the lock request queueing in one pipelined round trip (`queue_lock_request`: prune the priority band of the request in both queues (first: the old dead position of a requeued request is dropped before `ZADD NX` adds its new position), `ZADD NX` into the queue of the requested mode (timestamp score shifted by the priority band, see "Lock request priorities"), both queue heads with scores, then (the enabled lock index only) the lock index commands: request queue `PEXPIRE NX`+`GT` (queue ttl), `ZADD GT` of the lock name into the lock index (queue ttl), `ZREMRANGEBYSCORE` of expired lock names), drop the dead requests of other priority bands that block the request (the write queue head and the earlier opposite-mode request) with their bands in one more round trip that re-reads the heads (`drop_dead_requests_ahead`, Step 2.2, also in the pre-check: up to `MAX_DEAD_REQUEST_REMOVALS` = 5 such round trips per attempt, none while no dead request blocks), take the lock if allowed (see Read/Write locks; with the enabled lock index the obtaining `MULTI` ends with the lock index `ZADD GT` (lock ttl), the `:extendable_work_through` extension `MULTI` with `ZADD XX INCR`). Eager queueing (`:wait_for_lock`/`:dead_locking` without `fail_fast`) sends the queueing commands in the lock state round trip: `lock {}` = 4 round trips (`WATCH`, state + queueing, `MULTI/EXEC`, release), a failed attempt = 3. Pre-check (`precheck_lock`, retries and `fail_fast` attempts): the lock state (+ the queueing for retries) without `WATCH` in one round trip; an attempt that can not obtain the lock fails there (same results and log events in the same order: `lock_obstacle`/`log_lock_obstacle`, the dropped dead requests after the queueing events: `log_dropped_requests`), otherwise the attempt continues with `WATCH`/`MULTI` (a failed retry = 1 round trip, a successful one = 4 + the release; `fail_fast` on an obtained lock = 1); same-process conflicts are never decided by the pre-check. Handles reentrant conflicts (incl. read/write ones); write TTL extension via inline Lua (`PTTL` + `PEXPIRE`). |
+| `TryToLock` (`try_to_lock.rb`) | One attempt: an optimistic transaction (`Utilities.watched_transaction`: `WATCH` is the first command of the pipeline that reads the lock state, see "Optimistic transactions" below; write: lock key + readers registry, read: lock key only), one pipelined read of the lock state (`HGET acq_id`, `TIME`, own reader score, longest reader: write requests only), the lock request queueing in one pipelined round trip (`queue_lock_request`: prune the priority band of the request in both queues (first: the old dead position of a requeued request is dropped before `ZADD NX` adds its new position), `ZADD NX` into the queue of the requested mode (timestamp score shifted by the priority band, see "Lock request priorities"), both queue heads with scores, then (the enabled lock index only) the lock index commands: request queue `PEXPIRE NX`+`GT` (queue ttl), `ZADD GT` of the lock name into the lock index (queue ttl), `ZREMRANGEBYSCORE` of expired lock names), drop the dead requests of other priority bands that block the request (the write queue head and the earlier opposite-mode request) with their bands in one more round trip that re-reads the heads (`drop_dead_requests_ahead`, Step 2.2, also in the pre-check: up to `MAX_DEAD_REQUEST_REMOVALS` = 5 such round trips per attempt, none while no dead request blocks), take the lock if allowed (see Read/Write locks; with the enabled lock index the obtaining `MULTI` ends with the lock index `ZADD GT` (lock ttl), the `:extendable_work_through` extension `MULTI` with `ZADD XX INCR`). Eager queueing (`:wait_for_lock`/`:dead_locking`, `fail_fast` too: its failed "no try" attempt drops the request itself with `ZREM`, the acquirement does not dequeue it; a connection lost before it leaves the request till its `queue_ttl`, like any interrupted attempt) sends the queueing commands in the lock state round trip: `lock {}` = 3 round trips (`WATCH` + state + queueing, `MULTI/EXEC`, release), a failed attempt = 2 (`WATCH` + state + queueing, `UNWATCH`). Pre-check (`precheck_lock`, retries and `fail_fast` attempts): the lock state (+ the queueing for retries) without `WATCH` in one round trip; an attempt that can not obtain the lock fails there (same results and log events in the same order: `lock_obstacle`/`log_lock_obstacle`, the dropped dead requests after the queueing events: `log_dropped_requests`), otherwise the attempt continues with `WATCH`/`MULTI` (a failed retry = 1 round trip, a successful one = 3 + the release; `fail_fast`: an obtained lock = 1, a free lock = 3 + the release); same-process conflicts are never decided by the pre-check. Handles reentrant conflicts (incl. read/write ones); write TTL extension via inline Lua (`PTTL` + `PEXPIRE`). |
 | `WithAcqTimeout` | Global acquisition timeout (`timeout`). Its callback (`acq_dequeue` of `acquire_lock`) completes the acquirement when the lock is already obtained (`true`: no timeout error), otherwise releases the lock of an obtaining transaction that Redis can apply without the reply (`acq_process[:lock_obtaining_sent]`, set by `try_to_lock` right before `EXEC`, dropped at the start of each attempt and after a failed one: the same as `drop_failed_lock_series` of the series) and dequeues the request. |
 | `DelayExecution` | Retry delay + jitter between attempts. |
 | `DequeueFromLockQueue` | Removes the acquirer from the queue of the requested mode on timeout/failure; `release_unconfirmed_lock`: the owner-checked release of the lock of an interrupted obtaining (write: `RELEASE_OWN_LOCK`, read: own `ZREM` + `DEL`; `expire_lock` log). |
 | `YieldExpire` | Runs the user block (optionally `timed`: budget = `ttl` - time from the start of the successful attempt - `REDIS_TIMESHIFT_ERROR`, always within the lock lifetime; no budget left => the block is not invoked, `LockTtlTimeBudgetIsSpentError`; the budget exceeded => `TimedBlockExceedsLockTtlError`; `Timeout.timeout(0)` means no timeout; a long `ensure` of the block, `rescue Exception` and non-interruptible code can still outlive the lock; `auto_extend`: the block gets a lease of `LockKeeper` and the budget is `max_hold_time_during_auto_extend`, see "Lock auto extension"), then releases/expires the lock of the held mode (write: `EXPIRE 0`; read: `ZREM` own reader + `DEL` own read lock data; extendable reentrant: decrease). Known limitation (kept by the user's decision, documented in README): without `auto_extend` the write release and the write ttl decrease have no owner check, so a block longer than the ttl can delete/shorten the lock of another acquirer (with a lease: `RELEASE_OWN_LOCK`, `DECREASE_OWN_LOCK_PTTL`). |
 | `LogVisitor` / `InstrVisitor` / `TraceVisitor` | One method per lifecycle event for logs, instrumentation and spans (see "Tracing"). |
+
+**Optimistic transactions** (`Utilities.watched_transaction(rconn, watched_keys) { |transact| ... }`: `TryToLock`, `TryToLockSeries`, the
+`ExtendLockTTL` read extensions): `WATCH` is not a separate round trip, the block sends it as the first command of the pipeline that reads the
+watched state (its reply is dropped before the state is read by position). The guarantee is the one of `multi(watch:)`: Redis executes the commands of a
+connection in their order, a key changed after its read aborts `EXEC`.
+- One connection without reconnections from `WATCH` to `EXEC` (`RedisClient#disable_reconnection`, as in `multi(watch:)`): a transaction that redis-client
+  repeats on a new connection (`reconnect_attempts`, 2 by default with Sentinel) has no `WATCH` state and would give one lock to two acquirers. That is
+  why `WATCH` is never sent in a pipeline out of this helper. A connection lost in between raises, nothing is obtained.
+- No `WATCH` state is left on the connection: `EXEC` drops it, an empty transaction or a `StandardError` sends `UNWATCH` (an empty transaction is
+  not sent), the timeouts close the connection (see "Errors").
+- A client without `disable_reconnection` (`RedisClient::Decorator`): `multi(watch:)`, one more round trip (`WATCH` is repeated by the block).
+- Specs: `describe 'optimistic transactions: WATCH in the round trip of the lock state read'` (plain and decorated clients: a changed state, a lost
+  connection, no `WATCH` state left).
 
 ### Lock auto extension (`lock_keeper.rb`)
 
@@ -268,8 +282,8 @@ The second part of the lock acquisition core (not an operation module): `LockSer
 - Deadlock freedom: one `acquirer_position` in all request queues of the series, reset for all queues at once when the dead score is
   reached: all requests of a lock are ordered by `(score, acq_id)` in the same way in all queues, a request waits only for earlier
   requests, so a wait cycle is impossible for any order of the lock names (nested holders of the user's logic are out of it).
-- Attempt (`TryToLockSeries#try_to_lock_series`): the single lock attempt for N locks, built from its helpers: `multi(watch: watched_keys)`
-  (write: all lock keys + all registries, read: all lock keys) → one pipeline with `pipeline_lock_state` of each lock (`pipeline_series_lock_state`,
+- Attempt (`TryToLockSeries#try_to_lock_series`): the single lock attempt for N locks, built from its helpers: `watched_transaction` of `watched_keys`
+  (write: all lock keys + all registries, read: all lock keys) → one pipeline: `WATCH` + `pipeline_lock_state` of each lock (`pipeline_series_lock_state`,
   each lock has the same number of replies: `series_lock_state_replies`, read by the `LOCK_STATE_*` constants: `series_lock_states`) →
   conflicts per lock (`same_process_conflict_status`: `:conflict_dead_lock`/`:conflict_lock_upgrade` fail the series, work through locks are
   not queued and not obtained) → fail-fast check → the queueing of the other locks (eager queueing or `queue_series_lock_requests`) →
@@ -281,19 +295,20 @@ The second part of the lock acquisition core (not an operation module): `LockSer
   reentrant locks also `ZREM` their request: the pre-check of a retry queues all locks).
 - Pre-check (`precheck_lock_series`): retries and `fail_fast`, the lock state of all locks without `WATCH` in one round trip (with the queueing
   for retries); a same-process conflict of any lock continues the attempt (no decision), an obstacle fails it; never obtains locks.
-- Round trips (any number of locks): obtained series with a block: write = 6 (`WATCH`, state + queueing, `MULTI/EXEC`, release: `WATCH`, owners,
-  `MULTI/EXEC`), read = 4; failed attempt = 3; failed retry = 1 (pre-check); `fail_fast` on an obtained lock = 1; the dequeue of a failed series = 1.
+- Round trips (any number of locks): obtained series with a block = 3 (`WATCH` + state + queueing, `MULTI/EXEC`, the release); failed attempt = 2;
+  failed retry = 1 (pre-check); `fail_fast` on an obtained lock = 1; the dequeue of a failed series = 1.
 - Failures: `drop_failed_lock_series` runs in `ensure` for every series that is not obtained (a failure, the `timeout`, `Timeout.timeout` of the
   outer logic, Redis errors, `Thread#kill`): best effort (`run_non_critical`, never replaces the original error): the locks of the obtaining
   transaction whose reply is lost (`acq_process[:lock_processes]`, set before `EXEC`: owner-checked release of the `:lock_obtaining` locks) and the
-  requests in all queues (one pipeline of `ZREM`, except `:fail_fast_no_try`: nothing is queued). The result is built after it, in one place
+  requests in all queues (one pipeline of `ZREM`, except `:fail_fast_no_try`: the attempt has already dropped them). The result is built after it, in one place
   (`lock_series_obtaining_failed` log + event, then `raise_lock_series_error` with `raise_errors` or the failure result). Both releases go through
-  `complete_lock_series_release`: an interrupted release is repeated once (`ensure`, `run_non_critical`: an interruption is delivered once, the release is idempotent). All of it is best
+  `complete_lock_series_release`: an interrupted release is repeated once (`ensure`, `run_non_critical`: an interruption is delivered once, the release is idempotent), without the ttl decrease of
+  the extended locks (the first release can be applied without its reply: a second decrease would take the ttl of the outer logic). All of it is best
   effort: an interruption right at the entry of `ensure`, a second interruption or a dead process leave the locks till their ttl (the safe direction).
-- Release (`ReleaseLockSeries#release_lock_series`): by `lock_processes` and `held_rw_modes`: `:lock_obtaining` write locks: compare-and-delete in
-  one transaction (`WATCH` own keys + pipelined `HGET acq_id` + `DEL`, retried on abort with the keys still owned), read locks: `ZREM` + `DEL` of
-  the reader data; `:extendable_conflict_work_through`: the ttl is decreased by `ttl - spent time - REDIS_TIMESHIFT_ERROR` (write: `EVAL DECREASE_LOCK_PTTL`
-  in the same owner-checked transaction, read: `ZADD XX INCR`); `:conflict_work_through` locks are kept as is.
+- Release (`ReleaseLockSeries#release_lock_series`): by `lock_processes` and `held_rw_modes`, one round trip per held mode: `:lock_obtaining` write locks:
+  compare-and-delete of all of them by one Lua script (`RELEASE_OWN_LOCKS`), read locks: `ZREM` + `DEL` of the reader data;
+  `:extendable_conflict_work_through`: the ttl is decreased by `ttl - spent time - REDIS_TIMESHIFT_ERROR` (write: `EVAL DECREASE_OWN_LOCK_PTTL` in the same
+  pipeline, `call_once`: never repeated by the redis-client reconnections, read: `ZADD XX INCR`); `:conflict_work_through` locks are kept as is.
 - Results: with a block: the block result; without: `{ ok: true, result: { lock_series:, rql_lock_series:, acq_id:, hst_id:, ts:, ttl: } }`;
   `detailed_result: true`: `yield_result`, `locks_release_strategy`, `locks_released_at`, `locks_acq_time`, `locks_hold_time`, `lock_series`, `rql_lock_series`;
   failure: `{ ok: false, result: { error: :failed_to_acquire_lock_series, detailed_errors:, lock_series:, acquired_locks: [], missing_locks:, failed_on_lock: } }`
@@ -308,7 +323,7 @@ The second part of the lock acquisition core (not an operation module): `LockSer
   (per the blocking lock for the exit events); the detailed timeout error reads the raw state of the blocking lock (`blocking_lock_details`: no dependency on `LockInfo`/`QueueInfo`).
 - Design decisions: a waiting series reserves its turn in the queues of its free locks (`:queued`: these locks stay free, new requests wait for the
   series, bounded by its limits); `:random` needs all locks free at the same moment; a retry of a series with a reentrant lock has no one round
-  trip failure (the attempt decides conflicts); no Lua (WATCH/MULTI only).
+  trip failure (the attempt decides conflicts); no Lua in the acquirement (WATCH/MULTI only), the write release is an owner-checked Lua script.
 
 ### Main `lock` options (defaults from config)
 
@@ -406,10 +421,10 @@ trace sampling options, `trace_sample_this`, `trace_lock_names`, `trace_attribut
   `release_read_lock` (`ZREM` + `DEL` reader data, event `explicit_read_lock_release`, result
   `{ rel_time:, rel_key:, rel_acq_id:, lock_res: }`; `acquirer_id:` (default `nil` => current acquirer;
   when passed, `identity:` is ignored: the acquirer id already contains its identity) releases the read lock of a different acquirer) and `extend_lock_ttl(..., rw_mode: :read)`
-  (`multi(watch: [lock_key])`: extends only a live read lock while no write lock exists, never revives
+  (an optimistic transaction with `WATCH <lock_key>`: extends only a live read lock while no write lock exists, never revives
   an expired one; registry and reader data TTLs via `PEXPIRE NX`+`GT`). `unlock` releases everything.
 - `extend_lock_ttl(..., rw_mode: :read, all_read_locks: true)` (`false` by default, ignored for
-  `:write`; non-boolean in `:read` => `ArgumentError`): same `multi(watch: [lock_key])` (registry not
+  `:write`; non-boolean in `:read` => `ArgumentError`): the same transaction (registry not
   watched, so concurrent readers don't abort it), `ZRANGE WITHSCORES` snapshot, every live reader gets
   `ZADD XX INCR` + reader data `PEXPIRE NX`+`GT`, registry TTL = longest extended reader;
   `extended_locks_count` = the number of non-nil `ZADD` results (0 => `:async_expire_or_no_lock`).
@@ -701,8 +716,8 @@ hierarchy: `LockAlreadyObtainedError`, `LockAcquirementTimeoutError`, `LockAcqui
 `*IntermediateTimeoutError`s of `Timeout.timeout` for `timeout` and `timed`; like `Timeout::ExitException`,
 `rescue => e`/`rescue StandardError`/`rescue Timeout::Error`/`rescue nil` of the interrupted code (the user
 block, logger, instrumenter and tracer calls) can not swallow them; the library converts them to the public errors/results).
-redis-client sends `UNWATCH` on an interrupted `multi(watch:)` only for `StandardError`s, so every `with` block
-around a `multi(watch:)` (`TryToLock`, `TryToLockSeries`, `ExtendLockTTL` read extensions, `ReleaseLockSeries` write release) rescues
+`UNWATCH` is sent on an interrupted optimistic transaction (`Utilities.watched_transaction`, `multi(watch:)`) only for `StandardError`s, so every
+`with` block around it (`TryToLock`, `TryToLockSeries`, `ExtendLockTTL` read extensions) rescues
 both internal timeouts and `Timeout::ExitException` (the user's `Timeout.timeout` without an exception class), closes
 the connection (drops the WATCH state, reconnected on the next use) and re-raises. Messages show lock keys and
 acquirer/host ids with `inspect` (strings of different encodings can not be concatenated as is: `logic.md#18`).
@@ -715,11 +730,11 @@ acquirer/host ids with `inspect` (strings of different encodings can not be conc
 |---|---|
 | `Client` | Facade; constructor injection (caller-supplied `RedisClient`); `x` returns a result hash, `x!` raises |
 | `Acquirer::*` | One module per command; stateless `class << self` functions; uniform `{ ok:, result: }` returns (public API contract; swarm element internals use bare scalars/primitives) |
-| `AcquireLock` | Composition via `extend` mixins; optimistic concurrency (WATCH/MULTI; asymmetric WATCH for read/write locks) + Lua only for write TTL extension/decrease and the owner-checked operations of a lease (the release and the decrease, `LockKeeper` extensions: not the acquirement); strategy options (`access_strategy`, `conflict_strategy`, `rw_mode`) |
+| `AcquireLock` | Composition via `extend` mixins; optimistic concurrency (WATCH/MULTI; asymmetric WATCH for read/write locks) + Lua only for write TTL extension/decrease and the owner-checked operations: a lease (the release and the decrease, `LockKeeper` extensions) and the write release of a series (not the acquirement); strategy options (`access_strategy`, `conflict_strategy`, `rw_mode`) |
 | Log/Instr/Trace visitors | Visitor-style event hooks keep observability out of the algorithm; percent sampling via `sampling_happened?(percent)` |
 | `Logging` / `Instrument` / `Tracing` | Null Object defaults (`VoidLogger`, `VoidNotifier`, `VoidTracer`); Adapters (`instrument/active_support.rb`, `tracing/open_telemetry.rb` with its span handle); duck typing (`::Logger` API, `#notify(event, payload)`, `start_span`/`start_root_span`/`add_event`/`finish_span`) |
 | `Config` | Declarative DSL: `setting(key, default)` and `validate(key) { }` registries; access as `config['a.b']`; runtime `Client#configure` |
-| `Swarm` | Template base classes `SwarmElement::Threaded` (Thread) and `SwarmElement::Isolated` (Ractor; commands/replies via a per-element pair of `Ractor::Port`s, termination via `Ractor#monitor`). `ProbeHosts < Threaded`; `FlushZombies < Isolated` with its own connection from `RedisClientBuilder` (plain, pooled or sentinel). `Supervisor` watchdog thread restarts dead elements. |
+| `Swarm` | Template base classes `SwarmElement::Threaded` (Thread) and `SwarmElement::Isolated` (Ractor; commands/replies via a per-element pair of `Ractor::Port`s, termination via `Ractor#monitor`). `ProbeHosts < Threaded` (one `HSET` with all hosts of the process per probe); `FlushZombies < Isolated` with its own connection from `RedisClientBuilder` (plain, pooled or sentinel). `Supervisor` watchdog thread restarts dead elements. |
 | `Resource` | Single source of truth for key names and identity strings |
 | `LockKeeper` | One background thread per client (lazy, revived on demand, fork-aware), `Lease` per block of code, own connection, Lua with an owner check; no supervisor: `start`/`keep` revive it |
 | Misc | `Data < Hash` result object; `Utilities::Lock` `Monitor` wrapper (reentrant); global `Debugger` toggle |

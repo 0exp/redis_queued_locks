@@ -5,6 +5,8 @@ module RedisQueuedLocks
   module Acquirer
     module LockSeries
       module ReleaseLockSeries
+        RELEASE_OWN_LOCKS: String
+
         def release_lock_series: (
           RC::client redis,
           Array[String] lock_names,

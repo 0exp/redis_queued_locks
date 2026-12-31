@@ -808,8 +808,8 @@ RSpec.shared_examples 'redis_queued_locks' do
       interrupted_redis = RedisClient.config(db: 0, middlewares: [interrupter]).new_pool(timeout: 5)
       client = RedisQueuedLocks::Client.new(interrupted_redis)
 
-      # NOTE: the first command of the release: WATCH (write locks) and MULTI (read locks)
-      { write: 'WATCH', read: 'MULTI' }.each do |rw_mode, first_release_command|
+      # NOTE: the first command of the release: EVAL (write locks) and MULTI (read locks)
+      { write: 'EVAL', read: 'MULTI' }.each do |rw_mode, first_release_command|
         expect do
           client.lock_series('rel.a', 'rel.b', rw_mode:, ttl: 60_000) do
             interrupted_command = first_release_command
@@ -819,6 +819,95 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.locked?('rel.a')).to eq(false)
         expect(client.locked?('rel.b')).to eq(false)
         expect(client.keys).to be_empty
+      end
+
+      interrupted_redis.close
+    end
+
+    specify '#lock_series: the release never touches the locks of other acquirers' do
+      other_acquirer_id = 'rql:acq:1/2/3/4/other'
+      conflict_strategy = :extendable_work_through
+      round_trips = []
+      recorder = Module.new do
+        define_method(:call_pipelined) do |commands, redis_config, &block|
+          round_trips << commands.map(&:first)
+          super(commands, redis_config, &block)
+        end
+      end
+      recorded_redis = RedisClient.config(db: 0, middlewares: [recorder]).new_pool(timeout: 5)
+      client = RedisQueuedLocks::Client.new(recorded_redis)
+
+      client.lock('own.extended', ttl: 10_000, conflict_strategy:) do
+        client.lock_series(
+          'own.extended', 'own.released', 'own.kept', ttl: 20_000, conflict_strategy:
+        ) do
+          # NOTE: simulate the expired locks of the series that are obtained by another acquirer
+          %w[own.extended own.released].each do |lock_name|
+            redis.call('HSET', "rql:lock:#{lock_name}", 'acq_id', other_acquirer_id)
+            redis.call('PEXPIRE', "rql:lock:#{lock_name}", 60_000)
+          end
+          round_trips.clear
+        end
+
+        # NOTE: one round trip: the released locks and the ttl decrease of the extended lock
+        expect(round_trips).to eq([%w[EVAL EVAL]])
+        %w[own.extended own.released].each do |lock_name|
+          expect(redis.call('HGET', "rql:lock:#{lock_name}", 'acq_id')).to eq(other_acquirer_id)
+          expect(redis.call('PTTL', "rql:lock:#{lock_name}")).to be > 50_000
+        end
+        expect(client.locked?('own.kept')).to eq(false)
+      end
+
+      client.clear_locks
+      recorded_redis.close
+    end
+
+    specify '#lock_series: a release without its reply gives the extended ttl back once' do
+      interrupted_error = Class.new(StandardError)
+      interruption = nil
+      interrupter = Module.new do
+        define_method(:call_pipelined) do |commands, redis_config, &block|
+          interrupted_at, error = interruption
+          interruption = nil
+          raise(error) if interrupted_at == :before_release
+
+          super(commands, redis_config, &block).tap do
+            raise(error) if interrupted_at == :after_release
+          end
+        end
+      end
+      # NOTE: `reconnect_attempts`: redis-client repeats the commands after its connection errors
+      interrupted_redis =
+        RedisClient.config(db: 0, middlewares: [interrupter], reconnect_attempts: 3)
+                   .new_pool(timeout: 5)
+      client = RedisQueuedLocks::Client.new(interrupted_redis)
+      conflict_strategy = :extendable_work_through
+
+      # NOTE: the ttl of the outer lock after the release of the series (30 seconds of the outer
+      #   logic and 10 seconds of the series): a release that is not applied by Redis takes nothing
+      #   back (the lock only lives longer), an applied one is never repeated (20 seconds then)
+      [
+        [:write, :after_release, interrupted_error, 25_000..30_500],
+        [:write, :after_release, RedisClient::ReadTimeoutError, 25_000..30_500],
+        [:write, :before_release, interrupted_error, 35_000..40_500],
+        [:read, :after_release, interrupted_error, 25_000..30_500],
+        [:read, :before_release, interrupted_error, 35_000..40_500]
+      ].each do |rw_mode, interrupted_at, error, outer_lock_ttl|
+        aggregate_failures "#{rw_mode} locks, #{error} (#{interrupted_at})" do
+          client.lock('reply.outer', ttl: 30_000, rw_mode:, conflict_strategy:) do
+            expect do
+              client.lock_series(
+                'reply.outer', 'reply.inner', ttl: 10_000, rw_mode:, conflict_strategy:
+              ) { interruption = [interrupted_at, error] }
+            end.to raise_error(error)
+            expect(interruption).to eq(nil)
+            expect(client.lock_info('reply.outer')['rem_ttl']).to be_between(
+              outer_lock_ttl.begin, outer_lock_ttl.end
+            )
+            expect(client.locked?('reply.inner')).to eq(false)
+          end
+          expect(client.keys).to be_empty
+        end
       end
 
       interrupted_redis.close
@@ -1206,9 +1295,9 @@ RSpec.shared_examples 'redis_queued_locks' do
         round_trips.clear
 
         expect(client.lock_series('dead.a', 'dead.b', 'dead.c', ttl: 5_000) { :ok }).to eq(:ok)
-        # NOTE: (WATCH, the lock state), the removal, (MULTI/EXEC), (WATCH, owners, MULTI/EXEC)
-        expect(round_trips.size).to eq(7)
-        expect(round_trips[2].tally).to eq({ 'ZREMRANGEBYSCORE' => 6, 'ZRANGE' => 6 })
+        # NOTE: WATCH with the lock state, the removal, MULTI/EXEC, the release
+        expect(round_trips.size).to eq(4)
+        expect(round_trips[1].tally).to eq({ 'ZREMRANGEBYSCORE' => 6, 'ZRANGE' => 6 })
       end
 
       aggregate_failures 'log_lock_try: the dropped lock requests' do
@@ -1377,15 +1466,16 @@ RSpec.shared_examples 'redis_queued_locks' do
         aggregate_failures "an obtained series (write, #{locks_count} locks)" do
           round_trips.clear
           client.lock_series(*lock_names, ttl: 5_000) { :ok }
-          # NOTE: WATCH, the lock state with the queueing, MULTI/EXEC, compare-and-delete release
-          expect(round_trips.size).to eq(6)
+          # NOTE: WATCH with the lock state and the queueing, MULTI/EXEC, compare-and-delete release
+          expect(round_trips.size).to eq(3)
+          expect(round_trips.last).to eq(['EVAL'])
         end
 
         aggregate_failures "an obtained series (read, #{locks_count} locks)" do
           round_trips.clear
           client.lock_series(*lock_names, ttl: 5_000, rw_mode: :read) { :ok }
-          # NOTE: WATCH, the lock state with the queueing, MULTI/EXEC, the release transaction
-          expect(round_trips.size).to eq(4)
+          # NOTE: WATCH with the lock state and the queueing, MULTI/EXEC, the release transaction
+          expect(round_trips.size).to eq(3)
         end
 
         aggregate_failures "a failed series (#{locks_count} locks)" do
@@ -1394,9 +1484,9 @@ RSpec.shared_examples 'redis_queued_locks' do
 
           round_trips.clear
           client.lock_series(*lock_names, ttl: 5_000, retry_count: 4)
-          # NOTE: the failed attempt (WATCH, the lock state, UNWATCH), three failed pre-checks of
-          #   the retries (one round trip each) and the dequeue of all lock requests
-          expect(round_trips.size).to eq(7)
+          # NOTE: the failed attempt (WATCH with the lock state, UNWATCH), three failed pre-checks
+          #   of the retries (one round trip each) and the dequeue of all lock requests
+          expect(round_trips.size).to eq(6)
 
           round_trips.clear
           client.lock_series(*lock_names, ttl: 5_000, fail_fast: true)
@@ -1438,7 +1528,17 @@ RSpec.shared_examples 'redis_queued_locks' do
           pipelines.clear
           client.lock_series(*lock_names, ttl: 10_000, rw_mode:) { :ok }
 
-          lock_commands = state_pipeline.call.each_slice(
+          # NOTE: WATCH is the first command (the lock state is read after it), its reply is dropped
+          #   before the replies of the locks are read
+          watch_command, *state_commands = state_pipeline.call
+          watched_families = (rw_mode == :read) ? %w[lock] : %w[lock lock_readers]
+          expect(watch_command).to eq([
+            'WATCH',
+            *watched_families.flat_map do |key_family|
+              lock_names.map { |lock_name| "rql:#{key_family}:#{lock_name}" }
+            end
+          ])
+          lock_commands = state_commands.each_slice(
             try_to_lock::LOCK_STATE_QUEUE_REPLIES_AT + queue_replies + write_tail
           ).to_a
           expect(lock_commands.size).to eq(lock_names.size)
@@ -1479,8 +1579,9 @@ RSpec.shared_examples 'redis_queued_locks' do
         queueing = pipelines.find do |commands|
           commands.any? { |command| command[0..2] in ['ZADD', _, 'NX'] }
         end
+        # NOTE: WATCH and the lock state of each lock (the head and the write-only tail)
         expect(state_pipeline.call.size).to eq(
-          lock_names.size * (try_to_lock::LOCK_STATE_QUEUE_REPLIES_AT + 1)
+          1 + (lock_names.size * (try_to_lock::LOCK_STATE_QUEUE_REPLIES_AT + 1))
         )
         expect(queueing.size).to eq(2 * queue_replies)
         queued_keys = queueing.filter_map do |command|
@@ -2105,6 +2206,45 @@ RSpec.shared_examples 'redis_queued_locks' do
       expect(new_probes[client.current_host_id][:last_probe_score]).to(satisfy do |val|
         val > old_probes[client.current_host_id][:last_probe_score]
       end)
+    end
+
+    specify 'host probing: one round trip for all threads of the process' do
+      round_trips = []
+      recorder = Module.new do
+        define_method(:call) do |command, redis_config, &block|
+          round_trips << [command.first(2)]
+          super(command, redis_config, &block)
+        end
+        define_method(:call_pipelined) do |commands, redis_config, &block|
+          round_trips << commands.map { |command| command.first(2) }
+          super(commands, redis_config, &block)
+        end
+      end
+      recorded_redis =
+        RedisClient.config(db: 0, middlewares: [recorder]).new_pool(timeout: 5, size: 1)
+      client = RedisQueuedLocks::Client.new(recorded_redis)
+      client.swarm_info # NOTE: establish the recorded connection
+      threads = Array.new(3) { Thread.new { sleep } }
+      host_ids = client.possible_host_ids
+
+      round_trips.clear
+      probing_result = client.probe_hosts
+      expect(round_trips).to eq([[['HSET', RedisQueuedLocks::Resource::SWARM_KEY]]])
+
+      expect(probing_result).to match({ ok: true, result: be_a(Hash) })
+      probed_hosts = probing_result[:result]
+      # NOTE: the current thread and the new ones (threads of the previous examples can be finished
+      #   between the calls), one probe time for all of them
+      expect(host_ids).to include(*probed_hosts.keys)
+      expect(probed_hosts).to include(client.current_host_id)
+      expect(probed_hosts.size).to be > threads.size
+      expect(probed_hosts.values.uniq).to match([be_a(Float)])
+      expect(
+        redis.call('HGETALL', RedisQueuedLocks::Resource::SWARM_KEY).transform_values(&:to_f)
+      ).to eq(probed_hosts)
+
+      threads.each(&:kill).each(&:join)
+      recorded_redis.close
     end
 
     specify 'manual zombie flushing (with statuses)' do
@@ -7308,8 +7448,8 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.lock('prio.trips', ttl: 1_000, retry_count: 1)).to match({
           ok: true, result: hash_including(process: :lock_obtaining)
         })
-        # NOTE: WATCH, the lock state with the queueing, two removals, MULTI/EXEC
-        expect(counted_round_trips.call.size).to eq(5)
+        # NOTE: WATCH with the lock state and the queueing, two removals, MULTI/EXEC
+        expect(counted_round_trips.call.size).to eq(4)
         expect(round_trips.count(removal_round_trip)).to eq(2)
         expect(removal_logs.call).to contain_exactly(
           a_string_including("dead_acq_id => 'rql:acq:1/2/3/4/dead100' dead_priority => 100"),
@@ -7331,8 +7471,8 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.lock('prio.trips', ttl: 1_000, retry_count: 1)).to match({
           ok: true, result: hash_including(process: :lock_obtaining)
         })
-        # NOTE: WATCH, the lock state with the queueing, one removal of both bands, MULTI/EXEC
-        expect(counted_round_trips.call.size).to eq(4)
+        # NOTE: WATCH with the lock state and the queueing, one removal of both bands, MULTI/EXEC
+        expect(counted_round_trips.call.size).to eq(3)
         expect(round_trips).to include(
           %w[ZREMRANGEBYSCORE ZREMRANGEBYSCORE ZREMRANGEBYSCORE ZREMRANGEBYSCORE ZRANGE ZRANGE]
         )
@@ -7352,8 +7492,8 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.lock('prio.trips', ttl: 1_000, retry_count: 1)).to match({
           ok: false, result: :retry_limit_reached
         })
-        # NOTE: WATCH, the lock state with the queueing, MULTI/EXEC, the dequeue (ZREM)
-        expect(counted_round_trips.call.size).to eq(4)
+        # NOTE: WATCH with the lock state and the queueing, UNWATCH, the dequeue (ZREM)
+        expect(counted_round_trips.call.size).to eq(3)
         expect(round_trips).not_to include(removal_round_trip)
         redis.call('DEL', queue)
       end
@@ -7375,11 +7515,11 @@ RSpec.shared_examples 'redis_queued_locks' do
           ok: false, result: :retry_limit_reached
         })
         inject = nil
-        # NOTE: the first attempt (WATCH, the lock state with the queueing, MULTI/EXEC),
+        # NOTE: the first attempt (WATCH with the lock state and the queueing, UNWATCH),
         #   the pre-check, the removal, the dequeue (ZREM)
-        expect(counted_round_trips.call.size).to eq(6)
+        expect(counted_round_trips.call.size).to eq(5)
         expect(round_trips.count { |commands| commands.include?('WATCH') }).to eq(1)
-        expect(counted_round_trips.call[4]).to eq(removal_round_trip)
+        expect(counted_round_trips.call[3]).to eq(removal_round_trip)
         expect(removal_logs.call).to contain_exactly(
           a_string_including("dead_acq_id => 'rql:acq:1/2/3/4/dead9' dead_priority => 9")
         )
@@ -7402,10 +7542,10 @@ RSpec.shared_examples 'redis_queued_locks' do
         expect(client.lock('prio.trips', ttl: 1_000, retry_count: 2)).to match({
           ok: true, result: hash_including(process: :lock_obtaining)
         })
-        # NOTE: the first attempt (WATCH, the lock state with the queueing, removals, MULTI/EXEC),
-        #   the pre-check of the retry with the last removal, the attempt (WATCH, the lock state
-        #   with the queueing, MULTI/EXEC)
-        expect(counted_round_trips.call.size).to eq(3 + max_removals + 2 + 3)
+        # NOTE: the first attempt (WATCH with the lock state and the queueing, removals, UNWATCH),
+        #   the pre-check of the retry with the last removal, the attempt (WATCH with the lock state
+        #   and the queueing, MULTI/EXEC)
+        expect(counted_round_trips.call.size).to eq(2 + max_removals + 2 + 2)
         expect(round_trips.count(removal_round_trip)).to eq(max_removals + 1)
         expect(removal_logs.call.size).to eq(max_removals + 1)
         client.unlock('prio.trips')
@@ -9250,12 +9390,19 @@ RSpec.shared_examples 'redis_queued_locks' do
       #     and the queue heads (other bands: only a dead blocking request, in another round trip);
       #   - the enabled lock index adds the lock index commands to the end of the queueing commands
       #     (their replies are not read);
+      #   - WATCH is the first command of the attempt (the lock state is read after it): its reply
+      #     is dropped before the lock state is read, so the layout is recorded without WATCH;
       #   - pipelines are observed via a separate pool (the same db) with a recording middleware;
       try_to_lock = RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
       pipelines = []
+      watch_commands = []
       recorder = Module.new do
         define_method(:call_pipelined) do |commands, redis_config, &block|
-          pipelines << commands.map(&:dup)
+          recorded_commands = commands.map(&:dup)
+          if recorded_commands.first.first == 'WATCH'
+            watch_commands << recorded_commands.shift
+          end
+          pipelines << recorded_commands
           super(commands, redis_config, &block)
         end
       end
@@ -9315,8 +9462,17 @@ RSpec.shared_examples 'redis_queued_locks' do
       end
 
       %i[wait_for_lock work_through].each do |conflict_strategy|
+        watch_commands.clear
         write_state, write_queueing = lock_pipelines.call(:write, conflict_strategy)
         read_state, read_queueing = lock_pipelines.call(:read, conflict_strategy)
+
+        aggregate_failures "the watched keys (#{conflict_strategy})" do
+          # NOTE: readers do not watch the readers registry (they never invalidate each other)
+          expect(watch_commands).to eq([
+            ['WATCH', 'rql:lock:rw.pipeline', 'rql:lock_readers:rw.pipeline'],
+            ['WATCH', 'rql:lock:rw.pipeline']
+          ])
+        end
 
         aggregate_failures "the write-only tail (#{conflict_strategy})" do
           # NOTE: command names only (queueing commands have mode-specific keys)
@@ -9461,10 +9617,11 @@ RSpec.shared_examples 'redis_queued_locks' do
           result: :retry_limit_reached
         })
         # NOTE:
-        #   the first attempt (WATCH, lock state with the queueing, MULTI/EXEC),
+        #   the first attempt (WATCH with the lock state and the queueing, UNWATCH),
         #   two pre-checked retries, the dequeue (ZREM)
-        expect(round_trips.size).to eq(6)
+        expect(round_trips.size).to eq(5)
         expect(round_trips.count { |commands| commands.include?('WATCH') }).to eq(1)
+        expect(round_trips[1]).to eq(['UNWATCH'])
       end
 
       aggregate_failures 'retries: the pre-checked retries log the same events as the attempts' do
@@ -9493,8 +9650,17 @@ RSpec.shared_examples 'redis_queued_locks' do
           ok: true,
           result: hash_including(process: :lock_obtaining)
         })
-        # NOTE: pre-check, WATCH, lock state, lock request queueing, MULTI/EXEC
-        expect(round_trips.size).to eq(5)
+        # NOTE: the pre-check, WATCH with the lock state and the queueing, MULTI/EXEC
+        expect(round_trips.size).to eq(3)
+      end
+
+      aggregate_failures 'the free lock: WATCH with the lock state, MULTI/EXEC, the release' do
+        client.unlock('rw.precheck')
+        round_trips.clear
+        expect(client.lock('rw.precheck', ttl: 1_000) { :obtained }).to eq(:obtained)
+        expect(round_trips.size).to eq(3)
+        expect(round_trips.first).to start_with('WATCH', 'HGET', 'TIME', 'ZSCORE')
+        expect(round_trips[1]).to start_with('MULTI').and end_with('EXEC')
       end
 
       client.clear_locks
@@ -10243,6 +10409,286 @@ RSpec.shared_examples 'redis_queued_locks' do
         )
       end
       expect(client.keys).to be_empty
+    end
+  end
+
+  describe 'optimistic transactions: WATCH in the round trip of the lock state read' do
+    # NOTE: a pool of one connection (the same db) with a middleware: it records the round trips
+    #   and runs `hooks[<command>]` once right before the pipeline that begins with this command;
+    #   - `reconnect_attempts`: a transaction repeated on a new connection has no WATCH state;
+    let(:round_trips) { [] }
+    let(:hooks) { {} }
+    let(:observed_redis) do
+      recorded_round_trips = round_trips
+      pipeline_hooks = hooks
+      observer = Module.new do
+        define_method(:call) do |command, redis_config, &block|
+          recorded_round_trips << [command.first]
+          super(command, redis_config, &block)
+        end
+        define_method(:call_pipelined) do |commands, redis_config, &block|
+          pipeline_hooks.delete(commands.first.first)&.call
+          recorded_round_trips << commands.map(&:first)
+          super(commands, redis_config, &block)
+        end
+      end
+      RedisClient.config(db: 0, middlewares: [observer], reconnect_attempts: 3)
+                 .new_pool(timeout: 5, size: 1)
+    end
+    let(:client) { RedisQueuedLocks::Client.new(observed_redis) }
+    # NOTE: a decorated client has no `disable_reconnection` (the transaction is `multi(watch:)`);
+    #   (rbs test) it is not a `RedisClient` of the signatures;
+    let(:clients) do
+      next { 'RedisClient' => client } if RBS_RUNTIME_TEST
+
+      require 'redis_client/decorator'
+      decorated_redis = RedisClient::Decorator.create(Module.new).new(observed_redis)
+      {
+        'RedisClient' => client,
+        'RedisClient::Decorator' => RedisQueuedLocks::Client.new(decorated_redis)
+      }
+    end
+    let(:rw_modes) { %i[write read] }
+    let(:extension_modes) { [false, true] } # NOTE: `all_read_locks` of `#extend_lock_ttl`
+    # NOTE: the lock of another acquirer (raw commands: obtained regardless of the lock queues)
+    let(:other_acquirer_id) { 'rql:acq:1/2/3/4/other' }
+    let(:obtain_other_lock) do
+      lambda do |rw_mode, lock_name|
+        if rw_mode == :write
+          redis.call('HSET', "rql:lock:#{lock_name}", 'acq_id', other_acquirer_id)
+          redis.call('PEXPIRE', "rql:lock:#{lock_name}", 60_000)
+        else
+          expiration = (Time.now.to_f * 1_000).ceil + 60_000
+          redis.call('ZADD', "rql:lock_readers:#{lock_name}", expiration, other_acquirer_id)
+        end
+      end
+    end
+    let(:write_lock_owner) { -> (name) { redis.call('HGET', "rql:lock:#{name}", 'acq_id') } }
+    # NOTE: acquirer id => read lock expiration
+    let(:read_locks) do
+      -> (name) { redis.call('ZRANGE', "rql:lock_readers:#{name}", 0, -1, 'WITHSCORES').to_h }
+    end
+
+    after { observed_redis.close }
+
+    specify 'a lock state changed after its read aborts the transaction' do
+      # NOTE: the mode of the request, the mode of the new lock, is the requested lock obtained
+      #   (readers never invalidate the transactions of each other)
+      cases = [
+        [:write, nil, true],
+        [:write, :write, false],
+        [:write, :read, false],
+        [:read, nil, true],
+        [:read, :write, false],
+        [:read, :read, true]
+      ]
+
+      clients.each do |client_type, client|
+        cases.each do |rw_mode, new_lock, obtained|
+          aggregate_failures "#{client_type}: #{rw_mode} lock request, new lock: #{new_lock}" do
+            hooks['MULTI'] = -> { obtain_other_lock.call(new_lock, 'tx.race') if new_lock }
+            result = client.lock('tx.race', rw_mode:, ttl: 10_000, retry_count: 1)
+
+            expect(hooks).to be_empty
+            expect(result).to include(ok: obtained)
+            expect(result).to include(result: :retry_limit_reached) unless obtained
+            expect(write_lock_owner.call('tx.race')).to eq(
+              if new_lock == :write
+                other_acquirer_id
+              elsif rw_mode == :write && obtained
+                client.current_acquirer_id
+              end
+            )
+            expect(read_locks.call('tx.race').keys).to match_array([
+              (other_acquirer_id if new_lock == :read),
+              (client.current_acquirer_id if rw_mode == :read && obtained)
+            ].compact)
+            client.unlock('tx.race')
+          end
+        end
+
+        extension_modes.each do |all_read_locks|
+          aggregate_failures "#{client_type}: read lock extension (all: #{all_read_locks})" do
+            client.lock('tx.race', rw_mode: :read, ttl: 10_000)
+            expect(
+              client.extend_lock_ttl('tx.race', 5_000, rw_mode: :read, all_read_locks:)
+            ).to eq({ ok: true, result: { extended_locks_count: 1 } })
+
+            extended_read_locks = read_locks.call('tx.race')
+            hooks['MULTI'] = -> { obtain_other_lock.call(:write, 'tx.race') }
+            expect(
+              client.extend_lock_ttl('tx.race', 5_000, rw_mode: :read, all_read_locks:)
+            ).to eq({ ok: false, result: :async_expire_or_no_lock })
+            expect(hooks).to be_empty
+            expect(read_locks.call('tx.race')).to eq(extended_read_locks)
+            client.unlock('tx.race')
+          end
+        end
+      end
+    end
+
+    specify 'a connection lost after the lock state read: the transaction is not repeated' do
+      # NOTE: another acquirer obtains the lock at the same time: a transaction repeated by
+      #   redis-client on a new connection (without WATCH) would give one lock to two acquirers
+      lose_connection = lambda do
+        connection_id = observed_redis.call('CLIENT', 'ID')
+        hooks['MULTI'] = lambda do
+          obtain_other_lock.call(:write, 'tx.lost')
+          redis.call('CLIENT', 'KILL', 'ID', connection_id)
+        end
+      end
+
+      clients.each do |client_type, client|
+        rw_modes.each do |rw_mode|
+          aggregate_failures "#{client_type}: single lock (#{rw_mode})" do
+            lose_connection.call
+            expect do
+              client.lock('tx.lost', rw_mode:, ttl: 10_000)
+            end.to raise_error(RedisClient::ConnectionError)
+            expect(hooks).to be_empty
+            expect(write_lock_owner.call('tx.lost')).to eq(other_acquirer_id)
+            expect(read_locks.call('tx.lost')).to be_empty
+            client.unlock('tx.lost')
+          end
+
+          aggregate_failures "#{client_type}: lock series (#{rw_mode})" do
+            lose_connection.call
+            expect do
+              client.lock_series('tx.free', 'tx.lost', rw_mode:, ttl: 10_000)
+            end.to raise_error(RedisClient::ConnectionError)
+            expect(hooks).to be_empty
+            expect(write_lock_owner.call('tx.lost')).to eq(other_acquirer_id)
+            expect(read_locks.call('tx.lost')).to be_empty
+            expect(client.locked?('tx.free')).to eq(false)
+            client.unlock('tx.lost')
+          end
+        end
+
+        extension_modes.each do |all_read_locks|
+          aggregate_failures "#{client_type}: read lock extension (all: #{all_read_locks})" do
+            client.lock('tx.lost', rw_mode: :read, ttl: 10_000)
+            obtained_read_locks = read_locks.call('tx.lost')
+            lose_connection.call
+            expect do
+              client.extend_lock_ttl('tx.lost', 5_000, rw_mode: :read, all_read_locks:)
+            end.to raise_error(RedisClient::ConnectionError)
+            expect(hooks).to be_empty
+            expect(read_locks.call('tx.lost')).to eq(obtained_read_locks)
+            client.unlock('tx.lost')
+          end
+        end
+      end
+    end
+
+    specify 'attempts without a transaction leave no WATCH state on the connection' do
+      # NOTE: a transaction on the connection with the active WATCH is aborted (`nil`) when
+      #   a watched key is changed
+      expect_no_watch_state = lambda do
+        redis.call('HSET', 'rql:lock:tx.watch', 'touched', '1')
+        expect(observed_redis.multi { |transact| transact.call('PING') }).to eq(['PONG'])
+        client.unlock('tx.watch')
+      end
+      block_error = Class.new(StandardError)
+
+      clients.each do |client_type, client|
+        rw_modes.each do |rw_mode|
+          aggregate_failures "#{client_type}: the lock of another acquirer (#{rw_mode})" do
+            obtain_other_lock.call(:write, 'tx.watch')
+            expect(client.lock('tx.watch', rw_mode:, retry_count: 1)).to eq(
+              { ok: false, result: :retry_limit_reached }
+            )
+            expect_no_watch_state.call
+          end
+
+          aggregate_failures "#{client_type}: the lock series of this lock (#{rw_mode})" do
+            obtain_other_lock.call(:write, 'tx.watch')
+            expect(
+              client.lock_series('tx.free', 'tx.watch', rw_mode:, retry_count: 1)
+            ).to match({ ok: false, result: hash_including(failed_on_lock: 'tx.watch') })
+            expect_no_watch_state.call
+          end
+
+          aggregate_failures "#{client_type}: an error raised after WATCH (#{rw_mode})" do
+            hooks['MULTI'] = -> { raise(block_error) }
+            expect { client.lock('tx.watch', rw_mode:) }.to raise_error(block_error)
+            expect(round_trips.last).to eq(['UNWATCH'])
+            expect_no_watch_state.call
+          end
+        end
+
+        extension_modes.each do |all_read_locks|
+          aggregate_failures "#{client_type}: nothing to extend (all: #{all_read_locks})" do
+            expect(
+              client.extend_lock_ttl('tx.watch', 5_000, rw_mode: :read, all_read_locks:)
+            ).to eq({ ok: false, result: :async_expire_or_no_lock })
+            expect_no_watch_state.call
+          end
+        end
+      end
+      expect(client.keys).to be_empty
+    end
+
+    specify 'fail_fast: a lock obtained after the pre-check leaves no lock request' do
+      client.locked?('tx.fast') # NOTE: establish the recorded connection
+
+      { write: :read, read: :write }.each do |rw_mode, new_lock|
+        aggregate_failures "single lock (#{rw_mode})" do
+          hooks['WATCH'] = -> { obtain_other_lock.call(new_lock, 'tx.fast') }
+          round_trips.clear
+          expect(client.lock('tx.fast', rw_mode:, fail_fast: true)).to eq(
+            { ok: false, result: :fail_fast_no_try }
+          )
+          # NOTE: the pre-check, WATCH with the lock state and the queueing, the dequeue, UNWATCH
+          expect(round_trips.map(&:first)).to eq(%w[HGET WATCH ZREM UNWATCH])
+          expect(client.queued?('tx.fast')).to eq(false)
+          client.unlock('tx.fast')
+        end
+
+        aggregate_failures "lock series (#{rw_mode})" do
+          hooks['WATCH'] = -> { obtain_other_lock.call(new_lock, 'tx.fast') }
+          round_trips.clear
+          expect(
+            client.lock_series('tx.free', 'tx.fast', rw_mode:, fail_fast: true)
+          ).to match({
+            ok: false,
+            result: hash_including(
+              detailed_errors: { 'tx.fast' => { ok: false, result: :fail_fast_no_try } }
+            )
+          })
+          expect(round_trips.map(&:first)).to eq(%w[HGET WATCH ZREM UNWATCH])
+          expect(round_trips[2]).to eq(%w[ZREM ZREM])
+          expect(client.queued?('tx.free')).to eq(false)
+          expect(client.queued?('tx.fast')).to eq(false)
+          client.unlock('tx.fast')
+        end
+
+        aggregate_failures "the own lock without the reentrant logic (#{rw_mode})" do
+          client.lock('tx.fast', rw_mode:, ttl: 10_000)
+          expect(client.lock('tx.fast', rw_mode:, fail_fast: true)).to eq(
+            { ok: false, result: :fail_fast_no_try }
+          )
+          expect(client.queued?('tx.fast')).to eq(false)
+          expect(client.locked?('tx.fast')).to eq(true)
+          client.unlock('tx.fast')
+        end
+      end
+      expect(client.keys).to be_empty
+    end
+
+    specify 'read lock extension: WATCH with the lock state, the transaction' do
+      client.lock('tx.extension', rw_mode: :read, ttl: 10_000)
+      extension_modes.each do |all_read_locks|
+        round_trips.clear
+        client.extend_lock_ttl('tx.extension', 5_000, rw_mode: :read, all_read_locks:)
+        expect(round_trips.map(&:first)).to eq(%w[WATCH MULTI])
+      end
+
+      client.unlock_read('tx.extension')
+      extension_modes.each do |all_read_locks|
+        round_trips.clear
+        client.extend_lock_ttl('tx.extension', 5_000, rw_mode: :read, all_read_locks:)
+        expect(round_trips.map(&:first)).to eq(%w[WATCH UNWATCH])
+      end
     end
   end
 

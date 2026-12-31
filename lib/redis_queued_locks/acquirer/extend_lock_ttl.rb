@@ -310,7 +310,7 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
     #
     # @api private
     # @since 1.18.0
-    # @version 1.21.0
+    # @version 2.2.0
     # rubocop:disable Metrics/MethodLength
     def extend_read_lock_ttl(
       redis_client,
@@ -324,18 +324,20 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
       read_lock_key = RedisQueuedLocks::Resource.prepare_read_lock_key(lock_name, acquirer_id)
 
       result = redis_client.with do |rconn|
-        rconn.multi(watch: [lock_key]) do |transact|
-          # @type var lock_state: [Integer, Array[String], Float?]
+        watched_transaction(rconn, [lock_key]) do |transact|
+          # NOTE: WATCH and the state read in one round trip (see `Utilities.watched_transaction`)
+          # @type var lock_state: [String, Integer, Array[String], Float?]
           lock_state = rconn.pipelined do |pipeline|
+            pipeline.call('WATCH', lock_key)
             pipeline.call('EXISTS', lock_key)
             pipeline.call('TIME')
             pipeline.call('ZSCORE', lock_readers_key, acquirer_id)
           end
-          redis_time = RedisQueuedLocks::Resource.redis_time_ms(lock_state[1])
-          read_lock_expiration = lock_state[2].to_f
+          redis_time = RedisQueuedLocks::Resource.redis_time_ms(lock_state[2])
+          read_lock_expiration = lock_state[3].to_f
 
           # NOTE: no write lock and the read lock of the acquirer is alive
-          if lock_state[0] == 0 && read_lock_expiration > redis_time
+          if lock_state[1] == 0 && read_lock_expiration > redis_time
             extended_ttl = (read_lock_expiration + milliseconds - redis_time).ceil
             transact.call('ZADD', lock_readers_key, 'XX', 'INCR', milliseconds, acquirer_id)
             transact.call('PEXPIRE', lock_readers_key, extended_ttl, 'NX')
@@ -357,7 +359,7 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
              ::Timeout::ExitException
         # NOTE: (timeouts) an interrupted WATCH block (the internal timeouts and the user's
         #   `Timeout.timeout` without an exception class): the closed connection drops the WATCH
-        #   state (redis-client sends `UNWATCH` only on `StandardError`);
+        #   state (`watched_transaction` sends `UNWATCH` only on `StandardError`);
         rconn.close
         raise
       end
@@ -392,7 +394,7 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
     #
     # @api private
     # @since 1.18.0
-    # @version 1.21.0
+    # @version 2.2.0
     # rubocop:disable Metrics/MethodLength
     def extend_all_read_locks_ttl(
       redis_client,
@@ -405,20 +407,22 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
       extended_read_locks_count = 0
 
       result = redis_client.with do |rconn|
-        rconn.multi(watch: [lock_key]) do |transact|
-          # @type var lock_state: [Integer, Array[String], Array[[String, Float]]]
+        watched_transaction(rconn, [lock_key]) do |transact|
+          # NOTE: WATCH and the state read in one round trip (see `Utilities.watched_transaction`)
+          # @type var lock_state: [String, Integer, Array[String], Array[[String, Float]]]
           lock_state = rconn.pipelined do |pipeline|
+            pipeline.call('WATCH', lock_key)
             pipeline.call('EXISTS', lock_key)
             pipeline.call('TIME')
             pipeline.call('ZRANGE', lock_readers_key, '0', '-1', 'WITHSCORES')
           end
-          redis_time = RedisQueuedLocks::Resource.redis_time_ms(lock_state[1])
+          redis_time = RedisQueuedLocks::Resource.redis_time_ms(lock_state[2])
 
           # NOTE: no write lock => extend all live read locks
-          if lock_state[0] == 0
+          if lock_state[1] == 0
             registry_ttl = 0
 
-            lock_state[2].each do |(acquirer_id, read_lock_expiration)|
+            lock_state[3].each do |(acquirer_id, read_lock_expiration)|
               next unless read_lock_expiration > redis_time
 
               read_lock_key =
@@ -452,7 +456,7 @@ module RedisQueuedLocks::Acquirer::ExtendLockTTL
              ::Timeout::ExitException
         # NOTE: (timeouts) an interrupted WATCH block (the internal timeouts and the user's
         #   `Timeout.timeout` without an exception class): the closed connection drops the WATCH
-        #   state (redis-client sends `UNWATCH` only on `StandardError`);
+        #   state (`watched_transaction` sends `UNWATCH` only on `StandardError`);
         rconn.close
         raise
       end

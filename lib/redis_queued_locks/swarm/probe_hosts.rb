@@ -4,12 +4,14 @@
 # @since 1.9.0
 class RedisQueuedLocks::Swarm::ProbeHosts < RedisQueuedLocks::Swarm::SwarmElement::Threaded
   class << self
+    # Probes all hosts (threads) of the current process with one command (one round trip per probe,
+    # one probe time for all hosts).
     # Returns a list of living hosts as a element command result. Result example:
     # {
     #   ok: <Boolean>,
     #   result: {
-    #     host_id1 <String> => score1 <String>,
-    #     host_id2 <String> => score2 <String>,
+    #     host_id1 <String> => score1 <Float>,
+    #     host_id2 <String> => score2 <Float>,
     #     etc...
     #   }
     # }
@@ -20,21 +22,13 @@ class RedisQueuedLocks::Swarm::ProbeHosts < RedisQueuedLocks::Swarm::SwarmElemen
     #
     # @api private
     # @since 1.9.0
+    # @version 2.2.0
     def probe_hosts(redis_client, uniq_identity)
       possible_hosts = RedisQueuedLocks::Resource.possible_host_identifiers(uniq_identity)
-      probed_hosts = {} #: Hash[String,Float]
+      probe_score = Time.now.to_f
+      probed_hosts = possible_hosts.to_h { |host_id| [host_id, probe_score] }
 
-      redis_client.with do |rconn|
-        possible_hosts.each do |host_id|
-          rconn.call(
-            'HSET',
-            RedisQueuedLocks::Resource::SWARM_KEY,
-            host_id,
-            probe_score = Time.now.to_f
-          )
-          probed_hosts[host_id] = probe_score
-        end
-      end
+      redis_client.call('HSET', RedisQueuedLocks::Resource::SWARM_KEY, probed_hosts)
 
       { ok: true, result: probed_hosts }
     end

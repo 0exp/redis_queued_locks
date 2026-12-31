@@ -142,13 +142,14 @@ Still in scope (the exemption covers how specs are written, not whether the libr
 ### A. Lock safety and Redis correctness
 - Mutual exclusion only from the lock state checked under `WATCH`/`MULTI` (`logic.md#6`, `#14`); Lua only for the
   write TTL extension/decrease, the owner-checked release/decrease (`RELEASE_OWN_LOCK`, `DECREASE_OWN_LOCK_PTTL`: a lease,
-  an interrupted obtaining) and the lock keeper scripts (write and read extensions of a held lock), no new Lua in
+  an interrupted obtaining; `RELEASE_OWN_LOCKS`: the write locks of a series) and the lock keeper scripts (write and read extensions of a held lock), no new Lua in
   the RW acquisition path unless the user asked. No
   check-then-set in Ruby without a transaction; queues, client clocks, the lock index and the pre-check never
   decide mutual exclusion (the pre-check never obtains the lock).
 - Asymmetric WATCH (`acquirer.md#12`): writers watch `[lock_key, lock_readers_key]`, readers `[lock_key]` only.
-  No write to a watched key outside `MULTI` after `WATCH` (aborts the own `EXEC`); never merge `WATCH` into a
-  pipeline (unsafe on reconnect).
+  No write to a watched key outside `MULTI` after `WATCH` (aborts the own `EXEC`). `WATCH` goes into a pipeline (its
+  first command, before the reads) only inside `Utilities.watched_transaction`: a `WATCH` in a pipeline without
+  `disable_reconnection` till `EXEC` is unsafe on reconnect (the repeated transaction has no `WATCH` state: Blocker).
 - Lock state: write needs no write lock and no live readers; read needs no write lock; same-acquirer cases go
   through `conflict_strategy`; read→write upgrade never works through (`:conflict_lock_upgrade`, waits with
   `:wait_for_lock`).
@@ -164,10 +165,11 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   commands form a tail after the unconditional ones and are read under the same condition, position constants
   (`LOCK_STATE_*`, `QUEUE_HEAD_REPLY`, `KEY_STATE_REPLIES`, `LOCK_STATE_REPLIES`) and the layout spec updated;
   the reentrant write extension check `result.size == (lock_index_enabled ? 5 : 4)` follows its `MULTI`.
-- Round trips of the hot path must not regress silently (overview "Lock acquisition flow"): `lock {}` = 4, a
-  failed attempt = 3, a failed retry = 1 (pre-check), `fail_fast` on an obtained lock = 1, `unlock` without
-  readers = 1; the only extra round trips are the dead blocking request removals of Step 2.2 (one per removal, none
-  while nothing dead blocks). Independent reads share one `pipelined` round trip (also inside `multi(watch:)`).
+- Round trips of the hot path must not regress silently (overview "Lock acquisition flow"): `lock {}` = 3 (a lock
+  series too, any number of locks), a failed attempt = 2, a failed retry = 1 (pre-check), `fail_fast` on an obtained
+  lock = 1 and on a free one = 3 + the release, `unlock` without readers = 1, a swarm probe = 1; the only extra round
+  trips are the dead blocking request removals of Step 2.2 (one per removal, none while nothing dead blocks) and `WATCH`
+  of a decorated client. Independent reads share one `pipelined` round trip (also inside an optimistic transaction).
 - New destructive paths (delete/shorten a lock) check the owner, unless the change documents the trade-off as
   accepted by the user (like the known limitations in §5).
 - Shared mutable state behind `Utilities::Lock#synchronize` (`logic.md#9`).
@@ -185,14 +187,14 @@ Still in scope (the exemption covers how specs are written, not whether the libr
   `yield_expire` (a read request that works through the own write lock holds the write lock); a reader is released
   owner-safe (`ZREM` of the own member + `DEL` of the own reader data), `unlock` releases everything; the internal
   `rw_mode` never appears in the public `lock` result.
-- Read lock extension (`extend_lock_ttl(..., rw_mode: :read)`): `multi(watch: [lock_key])`, only a live read
+- Read lock extension (`extend_lock_ttl(..., rw_mode: :read)`): an optimistic transaction with `WATCH <lock_key>`, only a live read
   lock and only while no write lock exists, never revives an expired reader; `all_read_locks: true` extends every
   live reader (`ZADD XX INCR`), the registry/reader data TTLs keep the max (`PEXPIRE NX` + `GT`).
 - `fail_fast`: write fails on a write holder or live readers, read fails on a write holder (or the own live read);
   lock series: one mode for the whole series, one `acquirer_position` in all its queues, all locks in one transaction,
   nothing held between attempts, `release_lock_series` releases only the locks the series obtained and only the current
-  acquirer's (write: compare-and-delete in one transaction, read: `ZREM` + `DEL`), extended reentrant locks get their
-  ttl back (overview "Lock series").
+  acquirer's (write: compare-and-delete by one Lua script, read: `ZREM` + `DEL`), extended reentrant locks get their
+  ttl back (the second release of an interrupted one never decreases the ttl again; overview "Lock series").
 - Write-only result shapes stay unchanged; read keys/fields appear only when read data exists.
 - `read_lock_key` is `nil` for write requests; reader data is a data carrier only (the registry decides existence),
   without `acq_id`/`hst_id`; don't store derivable values; a new lock field updates every formatting copy (§2,

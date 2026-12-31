@@ -7,6 +7,21 @@
 # @api private
 # @since 1.23.0
 module RedisQueuedLocks::Acquirer::LockSeries::ReleaseLockSeries
+  # Releases the write locks of the given acquirer only: a lock of the series can be expired and
+  # obtained by another acquirer when the series logic exceeds the lock ttl.
+  #
+  # @return [String]
+  #
+  # @api private
+  # @since 2.2.0
+  RELEASE_OWN_LOCKS = <<~LUA_SCRIPT.strip.tr("\n", '').freeze
+    for _, lock_key in ipairs(KEYS) do
+      if redis.call("HGET", lock_key, "acq_id") == ARGV[1] then
+        redis.call("DEL", lock_key);
+      end;
+    end;
+  LUA_SCRIPT
+
   # @param redis [RedisClient]
   # @param lock_names [Array<String>]
   # @param lock_processes [Array<Symbol,NilClass>]
@@ -68,13 +83,9 @@ module RedisQueuedLocks::Acquirer::LockSeries::ReleaseLockSeries
 
   private
 
-  # Releases the write locks (and decreases the ttl of the extended ones) of the given acquirer
-  # (compare-and-delete: the lock can be expired and obtained by another acquirer when the series
-  # logic exceeds the lock ttl) in one transaction for the whole series (three round trips: WATCH,
-  # lock owners, MULTI/EXEC):
-  #   - an aborted transaction (one of the watched locks is changed) is retried with the locks
-  #     that were still owned by the acquirer at the last check: the locks of other acquirers
-  #     are neither touched nor watched, so the retries converge;
+  # Releases the write locks (and decreases the ttl of the extended ones) of the given acquirer in
+  # one round trip for the whole series (compare-and-delete: see `RELEASE_OWN_LOCKS`, the extended
+  # locks have the same owner check).
   #
   # @param redis [RedisClient]
   # @param lock_names [Array<String>] The locks to release.
@@ -85,59 +96,32 @@ module RedisQueuedLocks::Acquirer::LockSeries::ReleaseLockSeries
   #
   # @api private
   # @since 1.23.0
-  # rubocop:disable Metrics/MethodLength
+  # @version 2.2.0
   def release_write_lock_series(redis, lock_names, extended_lock_names, acquirer_id, decreased_ttl)
     return if lock_names.empty? && extended_lock_names.empty?
 
-    own_lock_keys = lock_names.map do |lock_name|
-      RedisQueuedLocks::Resource.prepare_lock_key(lock_name)
-    end
-    own_extended_lock_keys = extended_lock_names.map do |lock_name|
-      RedisQueuedLocks::Resource.prepare_lock_key(lock_name)
-    end
-
-    redis.with do |conn|
-      until own_lock_keys.empty? && own_extended_lock_keys.empty?
-        released = conn.multi(watch: own_lock_keys + own_extended_lock_keys) do |transaction|
-          # NOTE: (pipeline layout) one reply (lock owner) per lock: the released locks first
-          # @type var lock_owners: Array[String?]
-          lock_owners = conn.pipelined do |pipeline|
-            own_lock_keys.each { |lock_key| pipeline.call('HGET', lock_key, 'acq_id') }
-            own_extended_lock_keys.each { |lock_key| pipeline.call('HGET', lock_key, 'acq_id') }
-          end
-          extended_locks_at = own_lock_keys.size
-          own_lock_keys = own_lock_keys.select.with_index do |_lock_key, index|
-            lock_owners[index] == acquirer_id
-          end
-          own_extended_lock_keys = own_extended_lock_keys.select.with_index do |_lock_key, index|
-            lock_owners[extended_locks_at + index] == acquirer_id
-          end
-          own_lock_keys.each { |lock_key| transaction.call('DEL', lock_key) }
-          # NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
-          own_extended_lock_keys.each do |lock_key|
-            transaction.call(
-              'EVAL',
-              RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::DECREASE_LOCK_PTTL,
-              1,
-              lock_key,
-              decreased_ttl
-            )
-          end
+    redis.pipelined do |pipeline|
+      # NOTE: EVAL signature -> <lua script>, (number of keys), *(keys), *(arguments)
+      unless lock_names.empty?
+        lock_keys = lock_names.map do |lock_name|
+          RedisQueuedLocks::Resource.prepare_lock_key(lock_name)
         end
-        # NOTE: `nil` => the transaction is aborted (a watched lock is changed) => retry
-        break unless released == nil
+        pipeline.call('EVAL', RELEASE_OWN_LOCKS, lock_keys.size, *lock_keys, acquirer_id)
       end
-    rescue RedisQueuedLocks::LockAcquirementIntermediateTimeoutError,
-           RedisQueuedLocks::TimedLockIntermediateTimeoutError,
-           ::Timeout::ExitException
-      # NOTE: (timeouts) an interrupted WATCH block (the internal timeouts and the user's
-      #   `Timeout.timeout` without an exception class): the closed connection drops the WATCH
-      #   state (redis-client sends `UNWATCH` only on `StandardError`);
-      conn.close
-      raise
+      # NOTE: `call_once`: the second decrease would take the ttl of the outer logic, so a pipeline
+      #   with the extended locks is not repeated by the reconnection logic of redis-client;
+      extended_lock_names.each do |lock_name|
+        pipeline.call_once(
+          'EVAL',
+          RedisQueuedLocks::Acquirer::AcquireLock::YieldExpire::DECREASE_OWN_LOCK_PTTL,
+          1,
+          RedisQueuedLocks::Resource.prepare_lock_key(lock_name),
+          acquirer_id,
+          decreased_ttl
+        )
+      end
     end
   end
-  # rubocop:enable Metrics/MethodLength
 
   # Releases the read locks (and decreases the extended ones) of the given acquirer in one
   # transaction (other readers are not affected).

@@ -9,5 +9,9 @@ module RedisQueuedLocks
     # NOTE: (rbs test) runs inside the element Ractor (`Isolated.swarm_loop`), see `resource.rbs`;
     %a{rbs:test:skip} def self?.thread_state: (Thread thread) -> String
     def self?.clock_gettime: () -> Integer
+    def self?.watched_transaction: (
+      ::RedisClient rconn,
+      Array[String] watched_keys
+    ) { (::RedisClient::Multi transact) -> untyped } -> untyped
   end
 end
