@@ -9,7 +9,8 @@
 #     meta, reentrant lock data; acquirer and host are derived from the acquirer id and are not
 #     stored) with the read lock ttl; the readers registry is the only source of truth for
 #     the read lock existence (the data hash is a data carrier only);
-#   - mutual exclusion relies on the optimistic transactions only (WATCH/MULTI):
+#   - mutual exclusion relies on the optimistic transactions only (WATCH/MULTI, `WATCH` is sent in
+#     the round trip of the lock state read, see `RedisQueuedLocks::Utilities.watched_transaction`):
 #     - readers WATCH the write lock key: a new write lock invalidates the reader's transaction;
 #     - writers WATCH the write lock key and the readers registry: a new read lock invalidates
 #       the writer's transaction;
@@ -287,13 +288,14 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
     acquirer_dead_score = RedisQueuedLocks::Resource.acquirer_dead_score(queue_ttl)
     # Step X: eager queueing - the lock request is queued in the lock state round trip (Step 0.1)
     #   instead of a separate round trip in the classic logic (Steps 1-3). Only when the attempt
-    #   always reaches the classic logic or dequeues the request after the failure:
+    #   always reaches the classic logic or the request is dequeued after the failure:
     #   - `:wait_for_lock`: same-process conflicts are processed in the classic way;
     #   - `:dead_locking`: same-process conflicts fail the acquirement (the request is dequeued);
-    #   - not for `fail_fast` (the failed "no try" attempt does not dequeue the request) and not for
-    #     `:work_through`/`:extendable_work_through` (same-process conflicts exit without queueing);
-    eager_queueing =
-      !fail_fast && (conflict_strategy == :wait_for_lock || conflict_strategy == :dead_locking)
+    #   - (`fail_fast`) the failed "no try" attempt drops its request itself (Fast-Step X1): the
+    #     acquirement does not dequeue it;
+    #   - not for `:work_through`/`:extendable_work_through` (same-process conflicts exit without
+    #     queueing);
+    eager_queueing = conflict_strategy == :wait_for_lock || conflict_strategy == :dead_locking
     # Step X: pre-check - the lock state is checked without WATCH first (see Step PRE): `fail_fast`
     #   attempts (they fail on the obtained lock) and retries (the lock was not obtained yet);
     precheck = fail_fast || retry_attempt
@@ -311,7 +313,7 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
       )
 
       # Step PRE: (pre-check) the lock state without WATCH: the attempt that can not obtain
-      #   the lock fails in one round trip (no WATCH, lock state and MULTI/EXEC round trips);
+      #   the lock fails in one round trip (no UNWATCH round trip of the failed WATCH/MULTI logic);
       #   - the pre-check never obtains the lock: the attempt that can obtain the lock continues
       #     with the WATCH/MULTI logic below (the lock state is read again after WATCH);
       #   - see `precheck_lock` for details;
@@ -334,8 +336,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
       #     a read lock is obtained during the current lock acquirement);
       #   - read lock request does not watch the readers registry (readers should not invalidate
       #     transactions of each other);
-      rconn.multi(watch: (read_mode ? [lock_key] : [lock_key, lock_readers_key])) do |transact|
-        # Step 0.1: fetch the current lock state in one round trip:
+      watched_keys = read_mode ? [lock_key] : [lock_key, lock_readers_key]
+      RedisQueuedLocks::Utilities.watched_transaction(rconn, watched_keys) do |transact|
+        # Step 0.1: watch the lock state (Step 0) and fetch it in one round trip:
+        #   - WATCH is the first command: the state is read after it;
         #   - current write lock obtainer;
         #   - redis server time (read lock expiration is calculated in redis time);
         #   - read lock expiration of the current acquirer;
@@ -345,12 +349,16 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
         # NOTE: replies are read by their positions: see "pipeline layout" in `pipeline_lock_state`
         # @type var lock_state: Array[untyped]
         lock_state = rconn.pipelined do |pipeline|
+          pipeline.call('WATCH', *watched_keys)
           pipeline_lock_state(
             pipeline, lock_key, lock_readers_key, acquirer_id, read_mode, eager_queueing,
             request_queue, opposite_request_queue, acquirer_position, priority,
             acquirer_dead_score, lock_name, queue_ttl, lock_index_enabled, lock_index_grace_period
           )
         end
+        # NOTE: the reply of WATCH is not a part of the lock state: without it the positions of the
+        #   replies are the same as in the pre-check (it does not send WATCH);
+        lock_state.shift
         # @type var current_lock_obtainer: String?
         current_lock_obtainer = lock_state[LOCK_STATE_OBTAINER_REPLY]
         redis_time = RedisQueuedLocks::Resource.redis_time_ms(lock_state[LOCK_STATE_REDIS_TIME_REPLY])
@@ -479,6 +487,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
           current_lock_obtainer != nil || (read_mode ? read_locked_by_acquirer : read_locked)
         )
           # Fast-Step X1: lock is already obtained. fail fast leads to "no try".
+          #   - (eager queueing) the lock request is already queued in the lock state round trip and
+          #     the acquirement does not dequeue the request of the "no try" attempt: drop it here;
+          rconn.call('ZREM', request_queue, acquirer_id) if eager_queueing
           inter_result = :fail_fast_no_try
         else
           # Step 2.1: drop expired acquirers from the lock queues
@@ -614,10 +625,10 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
            RedisQueuedLocks::TimedLockIntermediateTimeoutError,
            ::Timeout::ExitException
       # NOTE: (timeouts) the timeout can interrupt the attempt inside the WATCH block:
-      #   redis-client sends `UNWATCH` only on `StandardError` (the internal timeouts and the
-      #   `Timeout.timeout` of the user without an exception class are `::Exception`s), and the
-      #   connection would return to the pool with the active WATCH (an EXEC of the next
-      #   transaction on it is aborted when a watched key is changed);
+      #   `UNWATCH` is sent only on `StandardError` (`Utilities.watched_transaction`; the internal
+      #   timeouts and the `Timeout.timeout` of the user without an exception class are
+      #   `::Exception`s), and the connection would return to the pool with the active WATCH (an
+      #   EXEC of the next transaction on it is aborted when a watched key is changed);
       #   - the closed connection drops the WATCH state and is reconnected on the next use;
       rconn.close
       raise
@@ -1303,7 +1314,8 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
   # Adds the lock state commands to the given pipeline (the lock state of the attempt and of
   # the pre-check: one round trip).
   #
-  # NOTE: (pipeline layout) replies are read by their positions in the pipeline:
+  # NOTE: (pipeline layout) replies are read by their positions in the pipeline (the attempt sends
+  #   WATCH before these commands and drops its reply before the reading):
   #   - [LOCK_STATE_OBTAINER_REPLY] HGET, [LOCK_STATE_REDIS_TIME_REPLY] TIME,
   #     [LOCK_STATE_OWN_READ_LOCK_REPLY] ZSCORE - all requests (the head of the pipeline);
   #   - [LOCK_STATE_QUEUE_REPLIES_AT, +5] lock request queueing (`queue_lock_request`: the request
@@ -1829,8 +1841,9 @@ module RedisQueuedLocks::Acquirer::AcquireLock::TryToLock
   end
 
   # Pre-check of the attempt (Step PRE): the lock state without WATCH (one round trip).
-  #   - `fail_fast` attempts: the lock state only (the request is not queued: the failed "no try"
-  #     attempt does not dequeue the request); fails with `:fail_fast_no_try` on the obtained lock;
+  #   - `fail_fast` attempts: the lock state only (the request is not queued: the acquirement does
+  #     not dequeue the request of the failed "no try" attempt); fails with `:fail_fast_no_try` on
+  #     the obtained lock;
   #   - retries: the lock state and the lock request queueing (the request is already queued by
   #     the previous attempts); fails with the obstacle of the classic logic (`lock_obstacle`)
   #     and logs the same events as the failed attempt in the same order;

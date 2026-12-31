@@ -18,6 +18,12 @@
   OpenTelemetry bundle; the Steep pitfall of type annotations inside the line range of an `ensure`;
 - **[Dev dependencies]** `opentelemetry-sdk`: the specs of the OpenTelemetry tracer (in-memory span exporter);
 - **[CI]** the OpenTelemetry tracer specs also run with the minimal supported `opentelemetry-api` (`1.0.0`) and SDK (`1.0.3`), the RBS stub of the API is checked against the gem;
+### Changed
+- less load on the Redis server: `#lock` and `#lock_series` (`fail_fast: true` too), the read lock extensions of `#extend_lock_ttl` and the swarm host
+  probes take fewer requests to Redis;
+### Fixed
+- `#lock_series`: the release repeated after an interruption could shorten the extended reentrant lock of the outer logic twice (this lock expired
+  too early);
 
 ## [2.1.0] - 2026-12-15
 ### Added

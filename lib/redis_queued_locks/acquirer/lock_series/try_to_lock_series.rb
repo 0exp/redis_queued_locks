@@ -4,8 +4,8 @@
 # `RedisQueuedLocks::Acquirer::LockSeries`):
 #   - mutual exclusion relies on the optimistic transaction only (WATCH/MULTI): the attempt watches
 #     the lock state of all locks of the series (write lock requests: the write lock keys and the
-#     readers registries, read lock requests: the write lock keys), reads the state of all locks
-#     in one round trip and obtains all locks with one transaction;
+#     readers registries, read lock requests: the write lock keys) and reads the state of all locks
+#     in one round trip, then it obtains all locks with one transaction;
 #   - nothing is held while the series waits: the attempt that can not obtain some lock of
 #     the series obtains nothing, so hold-and-wait is impossible;
 #   - the lock request of the series has one position in all lock request queues of the series
@@ -141,8 +141,7 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
     # Step 2.1 (prepare): requests queued before this score are expired (in both queues)
     acquirer_dead_score = RedisQueuedLocks::Resource.acquirer_dead_score(queue_ttl)
     # Step X: eager queueing (see `TryToLock#try_to_lock`)
-    eager_queueing =
-      !fail_fast && (conflict_strategy == :wait_for_lock || conflict_strategy == :dead_locking)
+    eager_queueing = conflict_strategy == :wait_for_lock || conflict_strategy == :dead_locking
     # Step X: pre-check (see `TryToLock#try_to_lock`)
     precheck = fail_fast || retry_attempt
 
@@ -184,17 +183,20 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
 
       # Step 0: watch the lock state of all locks of the series (and discard the acquirement if
       #   any lock state is changed during the attempt): see `watched_keys`;
-      rconn.multi(watch: watched_keys) do |transact|
-        # Step 0.1: fetch the current state of all locks in one round trip (and the lock request
-        #   queueing: eager queueing);
+      RedisQueuedLocks::Utilities.watched_transaction(rconn, watched_keys) do |transact|
+        # Step 0.1: watch the lock state (Step 0) and fetch the current state of all locks in one
+        #   round trip (and the lock request queueing: eager queueing);
+        #   - the reply of WATCH is dropped (see `TryToLock#try_to_lock`);
         # @type var state_replies: Array[untyped]
         state_replies = rconn.pipelined do |pipeline|
+          pipeline.call('WATCH', *watched_keys)
           pipeline_series_lock_state(
             pipeline, lock_keys, lock_readers_keys, acquirer_id, read_mode, eager_queueing,
             request_queues, opposite_request_queues, acquirer_position, priority,
             acquirer_dead_score, lock_names, queue_ttl, lock_index_enabled, lock_index_grace_period
           )
         end
+        state_replies.shift
         lock_states = series_lock_states(
           state_replies, lock_names.size, acquirer_id, read_mode, eager_queueing, lock_index_enabled
         )
@@ -256,6 +258,16 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
               (lock_state[:obtainer] != nil || lock_state[:read_locked])
           end
           if failed_lock_index
+            # Fast-Step X1: (eager queueing) the lock requests are already queued in the lock state
+            #   round trip and the acquirement does not dequeue the requests of the "no try"
+            #   attempt: drop them here;
+            if eager_queueing
+              rconn.pipelined do |pipeline|
+                request_queues.each do |request_queue|
+                  pipeline.call('ZREM', request_queue, acquirer_id)
+                end
+              end
+            end
             inter_result = :fail_fast_no_try
             next
           end
@@ -1020,7 +1032,8 @@ module RedisQueuedLocks::Acquirer::LockSeries::TryToLockSeries
 
   # Pre-check of the attempt (Step PRE): the lock state of the series without WATCH (one round
   # trip, see `TryToLock#precheck_lock`):
-  #   - `fail_fast` attempts: the lock state only (the lock requests are not queued); fails with
+  #   - `fail_fast` attempts: the lock state only (the lock requests are not queued: the
+  #     acquirement does not dequeue the requests of the failed "no try" attempt); fails with
   #     `:fail_fast_no_try` on the first obtained lock;
   #   - retries: the lock state and the lock request queueing; fails on the first obstacle (the same
   #     decision and logs as in the attempt);

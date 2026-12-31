@@ -2,7 +2,7 @@
 
 # @api private
 # @since 1.0.0
-# @version 1.24.0
+# @version 2.2.0
 module RedisQueuedLocks::Utilities
   require_relative 'utilities/lock'
 
@@ -52,6 +52,47 @@ module RedisQueuedLocks::Utilities
   # @since 1.14.0
   def clock_gettime
     ::Process.clock_gettime(::Process::CLOCK_MONOTONIC, :microsecond)
+  end
+
+  # The optimistic transaction (`WATCH`/`MULTI`/`EXEC`) in two round trips instead of the three ones
+  # of `multi(watch:)`: the block sends `WATCH` itself, as the first command of the pipeline that
+  # reads the watched state:
+  #   - the guarantee is the same: Redis executes the commands of a connection in their order, so
+  #     a watched key that is changed after its read aborts the transaction;
+  #   - the block and the transaction use one connection without reconnections (as `multi(watch:)`
+  #     does): the transaction on a new connection would be sent without the `WATCH` state;
+  #   - the `WATCH` state does not stay on the connection: `EXEC` drops it, otherwise (an empty
+  #     transaction, a `StandardError`) `UNWATCH` is sent; the interruptions by `::Exception`s (the
+  #     timeouts) are processed by the caller, as with `multi(watch:)`: it closes the connection;
+  #   - a client without `disable_reconnection` (`RedisClient::Decorator`): `multi(watch:)`, `WATCH`
+  #     of the block is repeated for the same keys on the same connection (it changes nothing);
+  #
+  # @param rconn [RedisClient] The connection fetched by `redis.with` (never a pool).
+  # @param watched_keys [Array<String>] The keys that the block sends in its `WATCH`.
+  # @yield [transact] The block sends `WATCH` before the first read of the watched keys.
+  # @yieldparam transact [RedisClient::Multi]
+  # @yieldreturn [void]
+  # @return [Array<Any>,NilClass]
+  #   - the replies of the transaction;
+  #   - `[]`: the block has added no commands (no transaction is sent);
+  #   - `nil`: the transaction is aborted (a watched key is changed);
+  #
+  # @api private
+  # @since 2.2.0
+  def watched_transaction(rconn, watched_keys, &block)
+    unless rconn.respond_to?(:disable_reconnection)
+      return rconn.multi(watch: watched_keys, &block)
+    end
+
+    rconn.disable_reconnection do
+      result = rconn.multi(&block)
+      rconn.call('UNWATCH') if result.is_a?(::Array) && result.empty?
+      result
+    rescue ::StandardError
+      # NOTE: a broken connection is closed: it has no `WATCH` state and should not be reconnected
+      rconn.call('UNWATCH') if rconn.connected?
+      raise
+    end
   end
 
   # Possible statuses (at the moment of Ruby@3.4):

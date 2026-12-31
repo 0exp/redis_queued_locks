@@ -5,12 +5,15 @@ class RedisClient
     def scan: (*untyped) { (String key) -> untyped } -> untyped
     def zscan: (String key, *untyped) { (String member, String score) -> untyped } -> untyped
     def multi: (?watch: Array[String]) { (Multi transact) -> untyped } -> untyped
-    def with: (?untyped) { (::RedisClient|::RedisClient::Pooled rconn) -> untyped } -> untyped
+    def with: (?untyped) { (::RedisClient rconn) -> untyped } -> untyped
     def close: () -> void
     def config: () -> ::RedisClient::config
   end
 
   include _Client
+
+  def disable_reconnection: () { (untyped raw_connection) -> untyped } -> untyped
+  def connected?: () -> boolish
 
   class Pooled
     include _Client
@@ -18,6 +21,7 @@ class RedisClient
 
   class Pipeline
     def call: (*untyped) -> untyped
+    def call_once: (*untyped) -> untyped
   end
 
   class Multi

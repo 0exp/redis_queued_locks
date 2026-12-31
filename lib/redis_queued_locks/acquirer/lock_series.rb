@@ -1058,6 +1058,9 @@ module RedisQueuedLocks::Acquirer::LockSeries
     # logic, `Thread#kill`, a lost connection) is completed by the second release: an interruption
     # is delivered once and the release is idempotent (it checks the owner and works with own read
     # locks only); the error of the first release is raised as is.
+    #   - the second release does not decrease the ttl of the extended reentrant locks: the first
+    #     one can be applied by Redis without the reply (a timeout), and the second decrease would
+    #     take the ttl of the outer logic (a not decreased ttl only makes the lock live longer);
     #
     # @param redis [RedisClient]
     # @param lock_names [Array<String>]
@@ -1069,6 +1072,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
     #
     # @api private
     # @since 1.23.0
+    # @version 2.2.0
     def complete_lock_series_release(
       redis,
       lock_names,
@@ -1087,9 +1091,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
       ensure
         unless is_series_released
           run_non_critical do
-            release_lock_series(
-              redis, lock_names, lock_processes, held_rw_modes, acquirer_id, decreased_ttl
-            )
+            release_lock_series(redis, lock_names, lock_processes, held_rw_modes, acquirer_id, 0)
           end
         end
       end
@@ -1153,7 +1155,7 @@ module RedisQueuedLocks::Acquirer::LockSeries
         end
       end
 
-      # NOTE: the failed "no try" attempt queues nothing
+      # NOTE: the failed "no try" attempt leaves no lock requests in the queues
       return if acq_process[:result] == :fail_fast_no_try
 
       run_non_critical do
